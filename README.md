@@ -3,10 +3,11 @@
 A safety layer for the writes an AI agent makes. A tool call that changes something is checked,
 shown to a human, and executed exactly once, with the arguments the human saw.
 
-TypeScript, Node 22 or later. Zod is the only dependency at run time.
+TypeScript, Node 22 or later. Zod is the only dependency of the core; the
+[MCP proxy](#mcp-proxy) also needs the MCP TypeScript SDK.
 
-> **Status: 0.1, not on npm.** The core and the benchmark are here. The adapters for the
-> Vercel AI SDK and for MCP, and a Postgres store, are not written yet: see
+> **Status: 0.2, not on npm.** The core, the benchmark and an MCP proxy are here. The adapter
+> for the Vercel AI SDK and a Postgres store are not written yet: see
 > [What is missing](#what-is-missing).
 
 ## The problem
@@ -119,6 +120,103 @@ Every method answers with a `GuardResult`: `executed`, `pending_approval`, `in_p
 Options of `createGuard`: `approvalTtlMs` (15 minutes), `maxWritesPerRun` (20),
 `requireDigest` (off), `canApprove`, `store`, `clock`.
 
+## MCP proxy
+
+`writegate-mcp` puts writegate in front of other MCP servers. An MCP client, such as Claude
+Desktop, Cursor or VS Code, connects to the proxy instead of to the servers. Reads pass through.
+A write becomes a proposal, the person approves the exact arguments, and the upstream tool runs
+once.
+
+```
+MCP client ──stdio──▶ writegate-mcp ──stdio──▶ upstream MCP servers
+                         │
+                         └─ approval: a form in the client, or a local page
+```
+
+**Configuration.** A JSON file lists the upstream servers, as an MCP client's configuration
+would:
+
+```json
+{
+  "upstreams": {
+    "brave": {
+      "command": "npx",
+      "args": ["-y", "@brave/brave-search-mcp-server"],
+      "env": { "BRAVE_API_KEY": "${BRAVE_API_KEY}" },
+      "trustReadOnlyHints": true
+    },
+    "notes": {
+      "command": "node",
+      "args": ["examples/notes-server.mjs"],
+      "tools": { "list_notes": "read", "clear_notes": "hide" }
+    }
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `upstreams.<name>` | A server to start. Its tools appear as `<name>__<tool>`. |
+| `env` | Its environment. `${NAME}` takes the value from the proxy's own environment. |
+| `tools` | `read`, `write` or `hide` per tool. |
+| `trustReadOnlyHints` | Treat tools the server annotates `readOnlyHint: true` as reads. Off by default: the annotation is the server's claim, and a tool is a write unless said otherwise. |
+| `actor` | The user the proxy acts for. Default: the operating system user. |
+| `approval` | `elicit` (default) asks through the client when it can show a form. `external` always waits for the approval page. |
+| `approvalPage` | `{ "port": 4319 }` (default) or `false`. |
+| `approvalTtlMinutes`, `maxWritesPerSession` | 15 and 20 by default. |
+
+**Running it.** Build, then point the client at the proxy. For Claude Desktop, in
+`claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "writegate": {
+      "command": "node",
+      "args": ["/path/to/writegate/dist/mcp/cli.js", "--config", "/path/to/writegate.config.json"],
+      "env": { "BRAVE_API_KEY": "..." }
+    }
+  }
+}
+```
+
+**Approval.** When the client supports form elicitation, the proxy asks there: the person sees
+the tool, the arguments and the digest, and answers yes or no. When it does not, the tool call
+answers that the write is waiting, and the proxy serves a page on `127.0.0.1` listing what waits,
+with an approve and a reject button. Its address, with an access token, is printed on stderr.
+Once approved, the model calling the same tool with the same arguments gets the result.
+
+A write the upstream answers with `isError` is recorded as failed. Calling it again asks again,
+and the retry carries the first attempt's idempotency key in `_meta["writegate/idempotencyKey"]`.
+MCP has no standard idempotency key, so only an upstream that reads that field avoids a double
+write after a timeout.
+
+`createMcpProxy` builds the same proxy from code, with connected clients, and accepts
+`authorize`, `validate` and `snapshot` per tool:
+
+```ts
+import { createMcpProxy } from "writegate/mcp";
+
+const proxy = await createMcpProxy({
+  actor: "ana",
+  upstreams: [{
+    name: "crm",
+    client: crmClient,
+    tools: {
+      create_contact: {
+        kind: "write",
+        validate: (args) => (String(args.email).includes("@")
+          ? []
+          : [{ code: "email", message: "Not an email address." }]),
+      },
+    },
+  }],
+});
+await proxy.server.connect(transport);
+```
+
+[`examples/`](examples) has a small notes server and two configurations, one with Brave Search.
+
 ## What it does not do
 
 - **It does not stop a model from proposing a bad write.** It makes sure a human sees the
@@ -136,7 +234,10 @@ Options of `createGuard`: `approvalTtlMs` (15 minutes), `maxWritesPerRun` (20),
 ## What is missing
 
 - An adapter that wraps writegate tools as Vercel AI SDK tools.
-- A proxy that puts writegate in front of any MCP server.
+- In the MCP proxy: the HTTP transport (the CLI serves stdio only), resources and prompts (only
+  tools are proxied), and a tool list that follows the upstream's changes (it is read once, at
+  start). Approval uses the SDK's multi-round-trip API, which serves the 2025 protocol and the
+  2026-07-28 one; the tests run on the 2025 protocol only.
 - A Postgres store. `MemoryStore` keeps proposals in one process and loses them on restart.
   The `Store` interface is five methods, each one atomic step.
 - Benchmark runs with a real model choosing the calls.

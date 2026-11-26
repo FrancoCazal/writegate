@@ -1,6 +1,6 @@
 {
   "name": "writegate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A safety layer for agent tool calls: validate, ask a human, execute exactly once.",
   "license": "MIT",
   "type": "module",
@@ -13,6 +13,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "default": "./dist/mcp/index.js"
     }
   },
   "files": [
@@ -27,13 +31,28 @@
     "bench:write": "tsx bench/run.ts --write"
   },
   "peerDependencies": {
-    "zod": "^4.0.0"
+    "zod": "^4.0.0",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@modelcontextprotocol/client": "^2.4.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.4.0",
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
     "zod": "^4.6.7"
+  },
+  "bin": {
+    "writegate-mcp": "./dist/mcp/cli.js"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/server": {
+      "optional": true
+    },
+    "@modelcontextprotocol/client": {
+      "optional": true
+    }
   }
 }

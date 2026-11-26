@@ -1,0 +1,11 @@
+{
+  "actor": "me",
+  "upstreams": {
+    "notes": {
+      "command": "node",
+      "args": ["examples/notes-server.mjs"],
+      "trustReadOnlyHints": true,
+      "tools": { "clear_notes": "hide" }
+    }
+  }
+}

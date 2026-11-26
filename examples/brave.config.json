@@ -1,0 +1,15 @@
+{
+  "upstreams": {
+    "brave": {
+      "command": "npx",
+      "args": ["-y", "@brave/brave-search-mcp-server"],
+      "env": { "BRAVE_API_KEY": "${BRAVE_API_KEY}" },
+      "trustReadOnlyHints": true
+    },
+    "notes": {
+      "command": "node",
+      "args": ["examples/notes-server.mjs"],
+      "trustReadOnlyHints": true
+    }
+  }
+}
