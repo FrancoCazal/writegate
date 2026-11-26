@@ -249,7 +249,7 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
     // The answer must come back for the same user and the same tool.
     bind: (ctx) => resolveActor(ctx),
   });
-  const server = new Server(options.serverInfo ?? { name: "writegate-mcp", version: "0.2.0" }, {
+  const server = new Server(options.serverInfo ?? { name: "writegate-mcp", version: "0.3.0" }, {
     capabilities: { tools: {} },
     requestState: { verify: codec.verify },
   });

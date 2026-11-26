@@ -9,6 +9,22 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      # The store's concurrency tests run against a real server here.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: writegate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      WRITEGATE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/writegate_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

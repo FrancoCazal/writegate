@@ -35,7 +35,7 @@ async function main() {
       stderr: "inherit",
       ...(spec.cwd ? { cwd: spec.cwd } : {}),
     });
-    const client = new Client({ name: "writegate-mcp", version: "0.2.0" });
+    const client = new Client({ name: "writegate-mcp", version: "0.3.0" });
     await client.connect(transport);
     clients.push(client);
     upstreams.push({

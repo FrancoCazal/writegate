@@ -36,6 +36,10 @@ export interface CallRequest {
   input: unknown;
   actor: string;
   runId: string;
+  /** The id your framework gives this tool call, such as the AI SDK's
+   *  `toolCallId`. It is recorded with the proposal the call becomes, and
+   *  `findCall` finds that proposal from it later, in another process too. */
+  callId?: string;
 }
 
 export interface DecisionRequest {
@@ -57,6 +61,9 @@ export interface Guard {
   /** Runs a failed proposal again, with the idempotency key of its first attempt. */
   retry(request: { proposalId: string; actor: string }): Promise<GuardResult>;
   get(proposalId: string): Promise<Proposal | undefined>;
+  /** The proposal that the call with this `callId` became in this run. The
+   *  first one recorded stands. */
+  findCall(request: { runId: string; callId: string }): Promise<Proposal | undefined>;
   readonly store: Store;
 }
 
@@ -116,7 +123,7 @@ export function createGuard(options: GuardOptions): Guard {
 
   async function audit(
     type: AuditEventType,
-    subject: { runId: string; actor: string; tool: string; proposalId?: string },
+    subject: { runId: string; actor: string; tool: string; proposalId?: string; callId?: string },
     detail?: string,
   ): Promise<void> {
     await store.append({
@@ -126,6 +133,7 @@ export function createGuard(options: GuardOptions): Guard {
       actor: subject.actor,
       tool: subject.tool,
       ...(subject.proposalId === undefined ? {} : { proposalId: subject.proposalId }),
+      ...(subject.callId === undefined ? {} : { callId: subject.callId }),
       ...(detail === undefined ? {} : { detail }),
     });
   }
@@ -241,8 +249,12 @@ export function createGuard(options: GuardOptions): Guard {
   }
 
   async function call(request: CallRequest): Promise<GuardResult> {
-    const { actor, runId } = request;
-    const subject = { runId, actor, tool: request.tool };
+    const { actor, runId, callId } = request;
+    const subject = { runId, actor, tool: request.tool, ...(callId === undefined ? {} : { callId }) };
+    const bound = (proposal: Proposal) => ({
+      ...subjectOf(proposal),
+      ...(callId === undefined ? {} : { callId }),
+    });
     const tool = Object.hasOwn(tools, request.tool) ? tools[request.tool] : undefined;
     if (!tool) {
       await audit("denied", subject, "unknown_tool");
@@ -314,10 +326,10 @@ export function createGuard(options: GuardOptions): Guard {
       return deny("write_limit");
     }
     if (outcome.kind === "duplicate") {
-      await audit("duplicate", subjectOf(outcome.proposal));
+      await audit("duplicate", bound(outcome.proposal));
       return answerFor(outcome.proposal, true);
     }
-    await audit("proposed", subjectOf(outcome.proposal));
+    await audit("proposed", bound(outcome.proposal));
     return { status: "pending_approval", proposal: view(outcome.proposal) };
   }
 
@@ -418,5 +430,14 @@ export function createGuard(options: GuardOptions): Guard {
     return claimed.attempts === 0 ? recheckAndExecute(tool, claimed) : execute(tool, claimed);
   }
 
-  return { call, approve, reject, retry, get: (id) => store.get(id), store };
+  async function findCall(request: { runId: string; callId: string }) {
+    for (const event of await store.events({ runId: request.runId })) {
+      if (event.callId === request.callId && event.proposalId !== undefined) {
+        return store.get(event.proposalId);
+      }
+    }
+    return undefined;
+  }
+
+  return { call, approve, reject, retry, findCall, get: (id) => store.get(id), store };
 }

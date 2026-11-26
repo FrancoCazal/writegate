@@ -154,6 +154,8 @@ export interface AuditEvent {
   actor: string;
   tool: string;
   proposalId?: string;
+  /** The framework's id for the tool call that led here, when it gave one. */
+  callId?: string;
   detail?: string;
 }
 

@@ -416,3 +416,25 @@ describe("the limit of writes per run", () => {
     pending(await t.call("withdraw", { amount: 3 }, ANA, "run-2"));
   });
 });
+
+describe("findCall", () => {
+  it("finds the proposal a call became, the first one recorded", async () => {
+    const t = setup();
+    const first = pending(
+      await t.guard.call({ tool: "withdraw", input: { amount: 10 }, actor: ANA, runId: RUN, callId: "c1" }),
+    );
+    await t.guard.call({ tool: "withdraw", input: { amount: 20 }, actor: ANA, runId: RUN, callId: "c1" });
+    expect((await t.guard.findCall({ runId: RUN, callId: "c1" }))?.id).toBe(first.id);
+  });
+
+  it("finds a duplicate call's proposal, only in its own run", async () => {
+    const t = setup();
+    const first = pending(
+      await t.guard.call({ tool: "withdraw", input: { amount: 10 }, actor: ANA, runId: RUN, callId: "c1" }),
+    );
+    await t.guard.call({ tool: "withdraw", input: { amount: 10 }, actor: ANA, runId: RUN, callId: "c2" });
+    expect((await t.guard.findCall({ runId: RUN, callId: "c2" }))?.id).toBe(first.id);
+    expect(await t.guard.findCall({ runId: "other", callId: "c1" })).toBeUndefined();
+    expect(await t.guard.findCall({ runId: RUN, callId: "c3" })).toBeUndefined();
+  });
+});

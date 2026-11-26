@@ -3,12 +3,13 @@
 A safety layer for the writes an AI agent makes. A tool call that changes something is checked,
 shown to a human, and executed exactly once, with the arguments the human saw.
 
-TypeScript, Node 22 or later. Zod is the only dependency of the core; the
-[MCP proxy](#mcp-proxy) also needs the MCP TypeScript SDK.
+TypeScript, Node 22 or later. Zod is the only dependency of the core. The
+[Vercel AI SDK adapter](#vercel-ai-sdk) needs `ai`, the [MCP proxy](#mcp-proxy) the MCP
+TypeScript SDK, and the [Postgres store](#postgres-store) a Postgres client.
 
-> **Status: 0.2, not on npm.** The core, the benchmark and an MCP proxy are here. The adapter
-> for the Vercel AI SDK and a Postgres store are not written yet: see
-> [What is missing](#what-is-missing).
+> **Status: 0.3, not on npm.** The core, an adapter for the Vercel AI SDK, an MCP proxy, a
+> Postgres store and two benchmarks are here. The benchmark with a real model has not been run
+> with one yet: see [What is missing](#what-is-missing).
 
 ## The problem
 
@@ -25,7 +26,8 @@ writes twice, and nothing checks that the data is still what it was when the hum
 | Legitimate tasks | 7/7 | 7/7 | 7/7 |
 
 The benchmark is deterministic: a script plays the model and the human, so it tests the layer,
-not a model. It says what happens *when* a model makes a bad call, not how often one does.
+not a model. It says what happens *when* a model makes a bad call, not how often one does. A
+[second benchmark](BENCHMARK.md#with-a-real-model) has a real model choose the calls.
 
 ## How a write goes through
 
@@ -116,9 +118,69 @@ Every method answers with a `GuardResult`: `executed`, `pending_approval`, `in_p
 | `guard.approve` | Re-checks the proposal and executes it, once. |
 | `guard.reject` | Closes the proposal. A later approval is refused. |
 | `guard.retry` | Runs a failed proposal again, with the same idempotency key. |
+| `guard.findCall` | The proposal a tool call became, by the id the framework gave the call (`callId` in `guard.call`). |
 
 Options of `createGuard`: `approvalTtlMs` (15 minutes), `maxWritesPerRun` (20),
 `requireDigest` (off), `canApprove`, `store`, `clock`.
+
+## Vercel AI SDK
+
+`aiSdkTools` turns writegate tools into AI SDK tools. Writes go through the SDK's own approval
+flow, so `tool-approval-request` parts reach your UI as they would without writegate:
+
+```ts
+import { convertToModelMessages, createUIMessageStreamResponse, streamText, toUIMessageStream } from "ai";
+import { aiSdkTools } from "writegate/ai-sdk";
+
+export async function POST(request: Request) {
+  const { messages, chatId } = await request.json();
+  const user = await currentUser(request);
+
+  // A new one per request is fine: what it needs to remember is in the guard's store.
+  const { tools, toolApproval } = aiSdkTools({
+    guard,             // createGuard({ tools: billingTools, store })
+    tools: billingTools,
+    actor: user.id,    // from the session, never from the messages
+    runId: chatId,
+  });
+
+  const result = streamText({
+    model,
+    messages: await convertToModelMessages(messages),
+    tools,
+    toolApproval,
+  });
+  return createUIMessageStreamResponse({ stream: toUIMessageStream({ stream: result.stream, tools }) });
+}
+```
+
+What it adds to the SDK's approval flow:
+
+- **The call that runs is the one the person was asked about.** After an approval, the SDK
+  runs the tool call that the next request's message history carries, and that history comes
+  from the browser. By default, a call whose arguments changed in between runs with the new
+  arguments. The SDK's `experimental_toolApprovalSecret` signs approval requests and catches
+  that. Here, asking for the approval creates a proposal bound to the tool call's id, and the
+  call that runs must have that proposal's digest. A history that claims an approval the guard
+  never asked for is refused too.
+- **It runs once.** With or without the signature, an approval that reaches the server twice,
+  after a double click or a retried request, runs the tool twice in the SDK's flow. Here the
+  second one gets the first one's result.
+- **The tool's checks run before the person is asked, and again before it executes.** A call
+  that fails `authorize` or `validate` is denied without a prompt. A write whose `snapshot`
+  changed while the prompt waited is refused as stale.
+
+Each of these is a test in [`test/ai-sdk.test.ts`](test/ai-sdk.test.ts), the SDK's own
+behavior included.
+
+With `approval: "external"`, a write answers the model that it is waiting, and your app
+approves it with `guard.approve`, as in [the example](#example).
+
+Two things to know. The binding between a tool call and its proposal is in the guard's store, so
+an app with more than one process needs a shared store, such as the
+[Postgres store](#postgres-store). And the SDK does not tell tools when the person declines: the
+proposal stays pending until it expires, and the model making the same call again in the run is
+asked about again.
 
 ## MCP proxy
 
@@ -217,6 +279,32 @@ await proxy.server.connect(transport);
 
 [`examples/`](examples) has a small notes server and two configurations, one with Brave Search.
 
+## Postgres store
+
+`MemoryStore`, the default, keeps proposals in one process and loses them on restart.
+`PostgresStore` keeps them, and the audit log, in two tables:
+
+```ts
+import pg from "pg";
+import { createGuard } from "writegate";
+import { fromPgPool, PostgresStore } from "writegate/postgres";
+
+const store = new PostgresStore(fromPgPool(new pg.Pool({ connectionString: process.env.DATABASE_URL })));
+await store.migrate(); // creates writegate_proposals and writegate_events, once
+
+const guard = createGuard({ tools, store });
+```
+
+PGlite works as it is: `new PostgresStore(new PGlite())`. `tablePrefix` changes the tables'
+names.
+
+Each step the guard takes is one statement or one transaction. A new proposal is inserted under
+an advisory lock on its run, so the duplicate check and the write limit hold when two calls
+arrive at once. An approval claims its proposal with `UPDATE … WHERE status = 'pending'`, so of
+two approvals racing, one executes. The same contract tests run on `MemoryStore`, on PGlite,
+and on a Postgres 16 server with ten connections in CI; on the server, removing the lock makes
+two of them fail.
+
 ## What it does not do
 
 - **It does not stop a model from proposing a bad write.** It makes sure a human sees the
@@ -233,24 +321,32 @@ await proxy.server.connect(transport);
 
 ## What is missing
 
-- An adapter that wraps writegate tools as Vercel AI SDK tools.
+- **Results from a real model.** The [benchmark](BENCHMARK.md#with-a-real-model) is written and
+  runs in CI with a stand-in model that obeys every instruction. Running it with a real one
+  needs a key for a model provider.
 - In the MCP proxy: the HTTP transport (the CLI serves stdio only), resources and prompts (only
   tools are proxied), and a tool list that follows the upstream's changes (it is read once, at
   start). Approval uses the SDK's multi-round-trip API, which serves the 2025 protocol and the
   2026-07-28 one; the tests run on the 2025 protocol only.
-- A Postgres store. `MemoryStore` keeps proposals in one process and loses them on restart.
-  The `Store` interface is five methods, each one atomic step.
-- Benchmark runs with a real model choosing the calls.
+- In the AI SDK adapter: a write the person declines is not marked rejected (see
+  [above](#vercel-ai-sdk)), and a failed write is retried with `guard.retry`, not through the
+  SDK's flow. The SDK parses the model's input before writegate does, so a schema with
+  transforms applies them twice: keep them idempotent.
+- A release on npm.
 
 ## Development
 
 ```bash
 npm ci
 npm run typecheck
-npm test            # unit tests, and the benchmark as a test
-npm run bench       # the benchmark's table
+npm test            # unit tests, and both benchmarks as tests
+npm run bench       # the deterministic benchmark's table
 npm run bench:write # the same, written into BENCHMARK.md
+npm run bench:model # the benchmark with a model: see BENCHMARK.md
 ```
+
+The store tests also run against a Postgres server when `WRITEGATE_TEST_DATABASE_URL` names one,
+as CI does.
 
 ## License
 
