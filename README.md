@@ -334,6 +334,14 @@ two of them fail.
   transforms applies them twice: keep them idempotent.
 - A release on npm.
 
+## Installing
+
+Not on npm yet. From GitHub, npm builds it on install:
+
+```bash
+npm install github:FrancoCazal/writegate
+```
+
 ## Development
 
 ```bash
