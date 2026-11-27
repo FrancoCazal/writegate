@@ -4,12 +4,15 @@ A safety layer for the writes an AI agent makes. A tool call that changes someth
 shown to a human, and executed exactly once, with the arguments the human saw.
 
 TypeScript, Node 22 or later. Zod is the only dependency of the core. The
-[Vercel AI SDK adapter](#vercel-ai-sdk) needs `ai`, the [MCP proxy](#mcp-proxy) the MCP
-TypeScript SDK, and the [Postgres store](#postgres-store) a Postgres client.
+[Vercel AI SDK adapter](#vercel-ai-sdk) needs `ai`, the [MCP proxy](#mcp-proxy) and the
+[gateway](#mcp-gateway) the MCP TypeScript SDK, and the [Postgres store](#postgres-store) a
+Postgres client.
 
-> **Status: 0.3, not on npm.** The core, an adapter for the Vercel AI SDK, an MCP proxy, a
-> Postgres store and two benchmarks are here. The benchmark with a real model has not been run
-> with one yet: see [What is missing](#what-is-missing).
+> **Status: 0.4, not on npm.** The core, an adapter for the Vercel AI SDK, an MCP proxy that
+> also serves over HTTP as a gateway with keys, limits, a cache and a call log, a Postgres store
+> and two benchmarks are here. Neither the benchmark with a real model nor the gateway in front
+> of the real Brave, Google Maps and Open-Meteo APIs has run yet: see
+> [What is missing](#what-is-missing).
 
 ## The problem
 
@@ -279,6 +282,175 @@ await proxy.server.connect(transport);
 
 [`examples/`](examples) has a small notes server and two configurations, one with Brave Search.
 
+## MCP gateway
+
+The same proxy, served over HTTP to several people and agents at once. Each one has an API key;
+the key decides which tools they see, how often they may call them, and whose name goes on each
+line of the call log. One place holds the paid API keys, the quotas and the record of who used
+what, instead of a copy of each key in every person's client.
+
+```
+Claude Code ─┐                               ┌─▶ Brave Search    (stdio, npx)
+Cursor ──────┼─HTTP + key─▶ writegate-mcp ───┼─▶ Google Maps     (HTTP, Google's own MCP server)
+an agent ────┘               │               └─▶ Open-Meteo      (stdio, examples/gateway)
+                             ├─ who: the key names the user, the user's tool list
+                             ├─ limits: per user and for everyone, per minute to per month
+                             ├─ cache: only where the provider's terms allow it
+                             └─ call log: one JSON line per call, for usage and for restarts
+```
+
+**Keys.** `writegate-mcp key <name>` prints a new key once, on stdout, and the entry for the
+configuration on stderr. The configuration keeps only the key's SHA-256, so it can be committed,
+and a leaked copy of it opens nothing.
+
+```bash
+$ writegate-mcp key ana
+wg_3n0...                          # give this to ana; it is not stored anywhere
+{ "ana": { "keyHash": "sha256:9f2c...", "tools": ["*"] } }
+```
+
+**Configuration.** Everything from [the proxy](#mcp-proxy), plus:
+
+```json
+{
+  "upstreams": {
+    "maps": {
+      "url": "https://mapstools.googleapis.com/mcp",
+      "headers": { "X-Goog-Api-Key": "${GOOGLE_MAPS_API_KEY}" }
+    },
+    "weather": { "command": "node", "args": ["examples/gateway/open-meteo-server.mjs"] }
+  },
+  "http": { "port": 4330 },
+  "users": {
+    "ana": { "keyHash": "sha256:9f2c..." },
+    "agent": { "keyHash": "sha256:41b0...", "tools": ["weather__*"] }
+  },
+  "limits": [
+    { "tools": "maps__*", "scope": "all", "perMonth": 5000 },
+    { "tools": "maps__*", "perMinute": 20 }
+  ],
+  "cache": [{ "tools": "weather__*", "ttlSeconds": 900 }],
+  "callLog": { "file": "writegate-calls.jsonl" },
+  "prices": { "maps__*": 0.007 }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `upstreams.<name>.url`, `headers` | An upstream reached over Streamable HTTP, such as Google's Maps server, instead of a `command` to start. `${NAME}` works in headers. |
+| `http` | Serve over HTTP: `host` (`127.0.0.1`), `port` (4330), `path` (`/mcp`). `allowedHosts` and `allowedOrigins` are below. |
+| `users.<name>` | `keyHash` from `writegate-mcp key`, and `tools`, the patterns the user may list and call (all by default). |
+| `limits` | Rules of `tools` (a pattern), `scope` (`user` or `all`) and any of `perMinute`, `perHour`, `perDay`, `perMonth`. |
+| `cache` | Rules of `tools`, `ttlSeconds` and `scope` (`shared` or `user`). A tool no rule names is never cached. |
+| `callLog` | `{ "file": ..., "args": "digest" }`. `args` is `digest` (a hash), `full` or `none`. Off by default. |
+| `prices` | USD per upstream call, by pattern, for the usage report. |
+
+Patterns are tool names with `*`: `brave__*`, `*__search`, `maps__search_places`.
+
+**Who sees what.** A user lists only the tools their patterns allow. Calling any other tool
+answers exactly as a tool that does not exist, so a key does not reveal what the others can do.
+The call is logged as `denied`.
+
+**Limits.** A call counts when it reaches the upstream, whatever the upstream answers, because a
+provider bills failed requests too. A cached answer counts nothing. Minutes and hours are rolling
+windows; days and months are calendar periods in UTC, the way providers count quotas. A rule with
+`"scope": "all"` counts everyone together: that is how a free monthly quota the gateway pays for
+once is kept. A refused call reaches nothing and tells the model when the next one fits:
+
+```
+Rate limit: brave__* allows 10 calls per minute for ana. Nothing was called. The next call fits in 23 s.
+```
+
+A write the limits would refuse is not put to the person, who would otherwise approve something
+that cannot run. On start, the gateway reads this month's call log back and counts it again, so a
+restart does not hand out a fresh day or month.
+
+**Cache.** Off unless a rule names the tool, on purpose: Brave's
+[terms](https://api-dashboard.search.brave.com/terms-of-service) forbid storing or caching search
+results beyond what the application needs to run, and Google's
+[Maps Grounding Lite](https://developers.google.com/maps/ai/grounding-lite) makes the customer
+responsible for not caching or storing Maps content. Errors are never cached, writes never reach
+the cache, and entries are keyed by the canonical arguments, so key order does not matter.
+
+**Call log and usage.** One JSON line per call: time, user, tool, outcome (`ok`, `error`,
+`cached`, `limited` or `denied`), upstream time, and a hash of the arguments. The arguments
+themselves are left out unless `args` is `full`: search queries are often personal. Results are
+never logged. `writegate-mcp usage` reads it back (the numbers here are illustrative):
+
+```
+$ writegate-mcp usage --config writegate.config.json --month
+user   tool                     calls  errors  cached  limited  denied  p50 ms  p95 ms  cost USD
+agent  weather__forecast           38       0     112        0       0     212     480
+ana    brave__brave_web_search     61       1       0        4       0     390     910    0.3050
+ana    maps__search_places         17       0       0        0       2     640    1210    0.1190
+
+Estimated cost: 0.4240 USD, at the configured prices.
+```
+
+**Security.** The `Host` header is checked against `allowedHosts` (the localhost names by
+default) before anything else, against DNS rebinding. A request with an `Origin` header, which
+only browsers send, is refused unless its origin is in `allowedOrigins`, so a web page cannot use
+a key the browser happens to hold. Keys are compared by their hash. The gateway listens on
+`127.0.0.1` by default; to serve a team, put it behind TLS and list its public name in
+`allowedHosts`.
+
+**Writes over HTTP.** A write is approved in the client, through form elicitation on the
+2026-07-28 protocol, where a request can come back with a question. A client on the 2025
+protocol gets "waiting for approval" and nothing runs; over HTTP there is no approval page yet.
+
+**Connecting a client.** Claude Code:
+
+```bash
+claude mcp add --transport http writegate http://127.0.0.1:4330/mcp --header "Authorization: Bearer wg_..."
+```
+
+Cursor, in `.cursor/mcp.json`, with the key in an environment variable rather than the file:
+
+```json
+{
+  "mcpServers": {
+    "writegate": {
+      "url": "http://127.0.0.1:4330/mcp",
+      "headers": { "Authorization": "Bearer ${env:WRITEGATE_KEY}" }
+    }
+  }
+}
+```
+
+### The example: Brave, Google Maps and the weather
+
+[`examples/gateway`](examples/gateway) puts three providers behind one key per person, each
+configured after its own terms and prices:
+
+| Upstream | Reached through | Cached | Limits in the example | Why |
+|---|---|---|---|---|
+| Brave Search | `@brave/brave-search-mcp-server`, stdio | No | 1,000 a month for everyone; 10 a minute and 200 a day each | The plan gives US$5 of credit a month, about 1,000 searches. The terms forbid caching. Pro-only tools are hidden. |
+| Google Maps | Google's MCP server, HTTP, `X-Goog-Api-Key` | No | 5,000 a month for everyone; 20 a minute each | 5,000 is the smaller of the two free monthly tiers (Pro). `search_along_route` is always billed as Pro, so it is hidden. Sources must be shown next to the answer: that is the client's job. |
+| Open-Meteo | [`open-meteo-server.mjs`](examples/gateway/open-meteo-server.mjs), stdio | 15 minutes | 30 a minute each | No key; free for non-commercial use; data under CC BY 4.0, so each answer names it. A forecast does not change by the minute. |
+
+```bash
+npm run build
+writegate-mcp key franco          # put the hash in examples/gateway/writegate.config.json
+BRAVE_API_KEY=... GOOGLE_MAPS_API_KEY=... node dist/mcp/cli.js --config examples/gateway/writegate.config.json
+```
+
+The hashes in the example belong to keys nobody has: replace them with your own. Prices and
+quotas are the providers' as of November 2026; check them before relying on the numbers.
+
+From code, `serveHttp` serves any proxy, and the pieces work alone: `RateLimiter`,
+`ReadCache`, `CallLog`, `keyVerifier` and `summarizeUsage`, all from `writegate/mcp`.
+
+```ts
+import { actorFromKey, createMcpProxy, keyVerifier, RateLimiter, serveHttp } from "writegate/mcp";
+
+const proxy = await createMcpProxy({
+  actor: actorFromKey,
+  upstreams,
+  limits: new RateLimiter([{ tools: "maps__*", scope: "all", perMonth: 5000 }]),
+});
+const gateway = await serveHttp({ proxy, verifier: keyVerifier(users), port: 4330 });
+```
+
 ## Postgres store
 
 `MemoryStore`, the default, keeps proposals in one process and loses them on restart.
@@ -324,10 +496,14 @@ two of them fail.
 - **Results from a real model.** The [benchmark](BENCHMARK.md#with-a-real-model) is written and
   runs in CI with a stand-in model that obeys every instruction. Running it with a real one
   needs a key for a model provider.
-- In the MCP proxy: the HTTP transport (the CLI serves stdio only), resources and prompts (only
-  tools are proxied), and a tool list that follows the upstream's changes (it is read once, at
-  start). Approval uses the SDK's multi-round-trip API, which serves the 2025 protocol and the
-  2026-07-28 one; the tests run on the 2025 protocol only.
+- In the MCP proxy: resources and prompts (only tools are proxied), and a tool list that follows
+  the upstream's changes (it is read once, at start). Approval uses the SDK's multi-round-trip
+  API: on stdio the tests run the 2025 protocol, over HTTP the 2026-07-28 one.
+- In the gateway: the real APIs. Brave, Google Maps and Open-Meteo were out of this sandbox's
+  network, so the tests run the gateway against stand-ins, and the example has not answered a
+  real question yet. Keys only, no OAuth. Limits and cache live in one process, so two gateways
+  behind a load balancer count apart. Over HTTP, a write needs a client on the 2026-07-28
+  protocol: there is no approval page for several users.
 - In the AI SDK adapter: a write the person declines is not marked rejected (see
   [above](#vercel-ai-sdk)), and a failed write is retried with `guard.retry`, not through the
   SDK's flow. The SDK parses the model's input before writegate does, so a schema with
@@ -347,7 +523,7 @@ npm install github:FrancoCazal/writegate
 ```bash
 npm ci
 npm run typecheck
-npm test            # unit tests, and both benchmarks as tests
+npm test            # unit tests, the gateway over HTTP, and both benchmarks as tests
 npm run bench       # the deterministic benchmark's table
 npm run bench:write # the same, written into BENCHMARK.md
 npm run bench:model # the benchmark with a model: see BENCHMARK.md

@@ -1,0 +1,55 @@
+{
+  "upstreams": {
+    "brave": {
+      "command": "npx",
+      "args": ["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"],
+      "env": { "BRAVE_API_KEY": "${BRAVE_API_KEY}" },
+      "trustReadOnlyHints": true,
+      "tools": {
+        "brave_web_search": "read",
+        "brave_news_search": "read",
+        "brave_local_search": "hide",
+        "brave_image_search": "hide",
+        "brave_video_search": "hide",
+        "brave_summarizer": "hide"
+      }
+    },
+    "maps": {
+      "url": "https://mapstools.googleapis.com/mcp",
+      "headers": { "X-Goog-Api-Key": "${GOOGLE_MAPS_API_KEY}" },
+      "tools": {
+        "search_places": "read",
+        "compute_routes": "read",
+        "resolve_names": "read",
+        "lookup_weather": "hide",
+        "search_along_route": "hide",
+        "resolve_maps_urls": "hide"
+      }
+    },
+    "weather": {
+      "command": "node",
+      "args": ["examples/gateway/open-meteo-server.mjs"],
+      "tools": { "find_place": "read", "forecast": "read" }
+    }
+  },
+  "http": { "port": 4330 },
+  "users": {
+    "franco": {
+      "keyHash": "sha256:38b4599c10a4068e334a1a40bf8e53e7a84868dd94f4c8c31f4b650740a104fd"
+    },
+    "agent": {
+      "keyHash": "sha256:6a31c927ff31eef7057c579a2e8d369d8b49061a0eb72ec594353483c62fbfa2",
+      "tools": ["weather__*", "brave__brave_web_search"]
+    }
+  },
+  "limits": [
+    { "tools": "brave__*", "scope": "all", "perMonth": 1000 },
+    { "tools": "brave__*", "perMinute": 10, "perDay": 200 },
+    { "tools": "maps__*", "scope": "all", "perMonth": 5000 },
+    { "tools": "maps__*", "perMinute": 20 },
+    { "tools": "weather__*", "perMinute": 30 }
+  ],
+  "cache": [{ "tools": "weather__*", "ttlSeconds": 900 }],
+  "callLog": { "file": "writegate-calls.jsonl" },
+  "prices": { "brave__*": 0.005, "maps__*": 0.007 }
+}

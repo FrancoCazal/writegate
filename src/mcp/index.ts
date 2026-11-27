@@ -1,2 +1,13 @@
 export { createMcpProxy } from "./proxy.js";
 export type { McpProxy, McpProxyOptions, ProxiedTool, ToolArgs, ToolPolicy, Upstream } from "./proxy.js";
+export { actorFromKey, serveHttp } from "./http.js";
+export type { GatewayHttp, GatewayHttpOptions } from "./http.js";
+export { generateKey, hashKey, KEY_PREFIX, keyVerifier } from "./keys.js";
+export type { KeyHolder } from "./keys.js";
+export { describeRefusal, RateLimiter } from "./limits.js";
+export type { LimitDecision, LimitRule, Window } from "./limits.js";
+export { ReadCache } from "./cache.js";
+export type { CacheRule } from "./cache.js";
+export { argsDigest, CallLog, reachedUpstream, readCallLog, summarizeUsage } from "./call-log.js";
+export type { CallLogOptions, CallOutcome, CallRecord, CallRecorder, UsageOptions, UsageRow } from "./call-log.js";
+export { matchesAny, toolPattern } from "./patterns.js";

@@ -13,6 +13,13 @@ import type {
 export class MemoryStore implements Store {
   private readonly proposals = new Map<string, Proposal>();
   private readonly log: AuditEvent[] = [];
+  private readonly maxEvents: number;
+
+  /** `maxEvents` keeps only the newest events, for a long-running process
+   *  such as the gateway, where every read adds one. Default: all of them. */
+  constructor(options: { maxEvents?: number } = {}) {
+    this.maxEvents = options.maxEvents ?? Number.POSITIVE_INFINITY;
+  }
 
   insert(
     proposal: Proposal,
@@ -59,6 +66,7 @@ export class MemoryStore implements Store {
 
   append(event: AuditEvent): Promise<void> {
     this.log.push(structuredClone(event));
+    if (this.log.length > this.maxEvents) this.log.splice(0, this.log.length - this.maxEvents);
     return Promise.resolve();
   }
 

@@ -13,6 +13,9 @@ import { z } from "zod";
 import { digestOf } from "../digest.js";
 import { createGuard, type Guard, type GuardOptions } from "../guard.js";
 import type { AnyTool, CallContext, GuardResult, Issue, ProposalView } from "../types.js";
+import type { ReadCache } from "./cache.js";
+import { argsDigest, type CallOutcome, type CallRecorder } from "./call-log.js";
+import { describeRefusal, type RateLimiter } from "./limits.js";
 
 /** An upstream tool's arguments: MCP sends a JSON object. */
 export type ToolArgs = Record<string, unknown>;
@@ -60,6 +63,18 @@ export interface McpProxyOptions {
   serverInfo?: { name: string; version: string };
   /** Called with each new proposal, for an approval page or a notification. */
   onProposal?: (proposal: ProposalView) => void;
+  /** Which tools a user may list and call. Default: every tool, for everyone.
+   *  A tool the user may not use is answered exactly as a missing one. */
+  access?: (actor: string, tool: string) => boolean;
+  /** Caps on upstream calls. A cached answer counts nothing. */
+  limits?: RateLimiter;
+  /** Answers to reads, for the tools its rules name. */
+  cache?: ReadCache;
+  /** Every call: who, which tool, what happened, how long the upstream took. */
+  log?: CallRecorder;
+  /** The run a call belongs to: duplicate writes and the write limit are per
+   *  run. Default: the session, or one run per proxy on stdio. */
+  runId?: (ctx: ServerContext, actor: string) => string;
 }
 
 export interface ProxiedTool {
@@ -74,6 +89,9 @@ export interface ProxiedTool {
 export interface McpProxy {
   /** Connect it to a transport. One server per connection. */
   server: Server;
+  /** A new server over the same tools, guard, limits and cache: one per
+   *  request when serving HTTP, where each request gets a fresh instance. */
+  createServer(): Server;
   /** Approve, reject or retry proposals outside MCP, for "external" approval. */
   guard: Guard;
   tools: ProxiedTool[];
@@ -101,6 +119,9 @@ class UpstreamToolError extends Error {
     super(textOf(result) || "The upstream tool returned an error.");
   }
 }
+
+/** Raised when a rate limit refuses an upstream call. Nothing was called. */
+class LimitError extends Error {}
 
 function textOf(result: CallToolResult): string {
   return result.content
@@ -173,19 +194,34 @@ function canElicit(server: Server, ctx: ServerContext): boolean {
 
 /**
  * An MCP server that sits between a client and other MCP servers. Reads pass
- * through. Writes become writegate proposals: the person approves the exact
- * arguments, and the upstream tool runs once.
+ * through, within the limits and the cache. Writes become writegate
+ * proposals: the person approves the exact arguments, and the upstream tool
+ * runs once.
  */
 export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy> {
-  const { upstreams, approval = "elicit", onProposal } = options;
+  const { upstreams, approval = "elicit", onProposal, access, limits, cache, log } = options;
   const resolveActor =
     typeof options.actor === "string" ? () => options.actor as string : options.actor;
-  // One run per connection: a call made twice on the same connection is one proposal.
+  // One run per proxy on stdio: a call made twice on the same connection is one proposal.
   const connectionRun = `run:${randomUUID()}`;
+  const resolveRun = options.runId ?? ((ctx: ServerContext) => ctx.sessionId ?? connectionRun);
 
   const guardTools: Record<string, AnyTool> = {};
   const listed: Tool[] = [];
   const proxied: ProxiedTool[] = [];
+  const kinds = new Map<string, "read" | "write">();
+
+  const record = (actor: string, tool: string, kind: "read" | "write", outcome: CallOutcome, args: ToolArgs, extra: { ms?: number; limit?: string } = {}) =>
+    log?.record({
+      at: new Date().toISOString(),
+      user: actor,
+      tool,
+      kind,
+      outcome,
+      args: argsDigest(args),
+      input: args,
+      ...extra,
+    });
 
   for (const upstream of upstreams) {
     if (!NAME.test(upstream.name)) {
@@ -197,12 +233,29 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
       const name = `${upstream.name}${SEPARATOR}${tool.name}`;
       const kind = kindOf(policy);
       const rules = typeof policy === "string" ? {} : policy;
-      const call = (args: ToolArgs, meta?: Record<string, unknown>) =>
-        upstream.client.callTool({
-          name: tool.name,
-          arguments: args,
-          ...(meta ? { _meta: meta } : {}),
-        }) as Promise<CallToolResult>;
+
+      /** The one place an upstream is called: limits first, then the call, timed and logged. */
+      const call = async (args: ToolArgs, actor: string, meta?: Record<string, unknown>): Promise<CallToolResult> => {
+        const decision = limits?.take(actor, name);
+        if (decision && !decision.ok) {
+          await record(actor, name, kind, "limited", args, { limit: `${decision.rule.tools} ${decision.window}` });
+          throw new LimitError(describeRefusal(decision, actor));
+        }
+        const started = performance.now();
+        const elapsed = () => Math.round(performance.now() - started);
+        try {
+          const result = (await upstream.client.callTool({
+            name: tool.name,
+            arguments: args,
+            ...(meta ? { _meta: meta } : {}),
+          })) as CallToolResult;
+          await record(actor, name, kind, result.isError ? "error" : "ok", args, { ms: elapsed() });
+          return result;
+        } catch (error) {
+          await record(actor, name, kind, "error", args, { ms: elapsed() });
+          throw error;
+        }
+      };
 
       if (kind === "read") {
         const read = rules as Partial<Extract<ToolPolicy, { kind: "read" }>>;
@@ -210,7 +263,22 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
           kind: "read",
           input: argsSchema,
           ...(read.authorize ? { authorize: read.authorize } : {}),
-          execute: (args: ToolArgs) => call(args),
+          execute: async (args: ToolArgs, ctx: CallContext) => {
+            const cached = cache?.get(ctx.actor, name, args, ctx.now);
+            if (cached) {
+              await record(ctx.actor, name, "read", "cached", args);
+              return cached;
+            }
+            try {
+              const result = await call(args, ctx.actor);
+              cache?.set(ctx.actor, name, args, result, ctx.now);
+              return result;
+            } catch (error) {
+              // A refused read is an answer the model can act on, not a failure.
+              if (error instanceof LimitError) return text(error.message, true);
+              throw error;
+            }
+          },
         };
         listed.push({ ...tool, name });
       } else {
@@ -225,7 +293,7 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
           summarize: write.summarize ?? (() => name),
           execute: async (args: ToolArgs, ctx) => {
             // Passed on for upstreams that honor it. MCP has no standard key.
-            const result = await call(args, { "writegate/idempotencyKey": ctx.idempotencyKey });
+            const result = await call(args, ctx.actor, { "writegate/idempotencyKey": ctx.idempotencyKey });
             if (result.isError) throw new UpstreamToolError(result);
             return result;
           },
@@ -239,28 +307,19 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
           description: `${tool.description ?? ""}\n\nThis action runs only after a person approves it.`.trim(),
         });
       }
+      kinds.set(name, kind);
       proxied.push({ name, upstream: upstream.name, upstreamName: tool.name, kind });
     }
   }
 
   const guard = createGuard({ ...options.guard, tools: guardTools });
+  // Shared by every server instance: over HTTP, the request that carries the
+  // person's answer is served by another instance than the one that asked.
   const codec = createRequestStateCodec<ApprovalState>({
     key: randomBytes(32),
     // The answer must come back for the same user and the same tool.
     bind: (ctx) => resolveActor(ctx),
   });
-  const server = new Server(options.serverInfo ?? { name: "writegate-mcp", version: "0.3.0" }, {
-    capabilities: { tools: {} },
-    requestState: { verify: codec.verify },
-  });
-
-  const ask = async (ctx: ServerContext, state: ApprovalState, message: string) =>
-    inputRequired({
-      inputRequests: {
-        [APPROVAL_KEY]: inputRequired.elicit({ message, requestedSchema: answerSchema }),
-      },
-      requestState: await codec.mint(state, ctx),
-    });
 
   const prompt = (proposal: ProposalView) =>
     [
@@ -270,54 +329,92 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
       `Digest: ${proposal.digest.slice(0, 12)}`,
     ].join("\n");
 
-  server.setRequestHandler("tools/list", () => ({ tools: listed }));
+  const allowed = (actor: string, tool: string) => access === undefined || access(actor, tool);
 
-  server.setRequestHandler("tools/call", async (request, ctx) => {
-    const name = request.params.name;
-    const args = request.params.arguments ?? {};
-    const actor = resolveActor(ctx);
-    const runId = ctx.sessionId ?? connectionRun;
+  function createServer(): Server {
+    const server = new Server(options.serverInfo ?? { name: "writegate-mcp", version: "0.4.0" }, {
+      capabilities: { tools: {} },
+      requestState: { verify: codec.verify },
+    });
 
-    // A retried request that carries the person's answer.
-    const answer = inputResponse(ctx.mcpReq.inputResponses, APPROVAL_KEY);
-    const state = ctx.mcpReq.requestState<ApprovalState>();
-    if (answer.kind === "elicit" && state) {
-      const proposal = await guard.get(state.proposalId);
-      // The answer is for this proposal only: same tool, same arguments, same user.
-      if (!proposal || proposal.tool !== name || proposal.digest !== digestOf(name, args, actor)) {
-        return text("The approval does not match this call. Nothing was run.", true);
+    const ask = async (ctx: ServerContext, state: ApprovalState, message: string) =>
+      inputRequired({
+        inputRequests: {
+          [APPROVAL_KEY]: inputRequired.elicit({ message, requestedSchema: answerSchema }),
+        },
+        requestState: await codec.mint(state, ctx),
+      });
+
+    server.setRequestHandler("tools/list", (_request, ctx) => {
+      const actor = resolveActor(ctx);
+      return { tools: listed.filter((tool) => allowed(actor, tool.name)) };
+    });
+
+    server.setRequestHandler("tools/call", async (request, ctx) => {
+      const name = request.params.name;
+      const args = request.params.arguments ?? {};
+      const actor = resolveActor(ctx);
+      const runId = resolveRun(ctx, actor);
+      const kind = kinds.get(name);
+
+      if (kind !== undefined && !allowed(actor, name)) {
+        await record(actor, name, kind, "denied", args);
+        return describe({ status: "denied", reason: "unknown_tool", message: "No such tool." });
       }
-      const parsed = answerSchema.safeParse(answer.content);
-      const approved = answer.action === "accept" && parsed.success && parsed.data.approve;
-      if (!approved) return describe(await guard.reject({ proposalId: proposal.id, actor }));
-      const result =
-        state.op === "retry"
-          ? await guard.retry({ proposalId: proposal.id, actor })
-          : await guard.approve({ proposalId: proposal.id, actor, digest: proposal.digest });
+
+      // A retried request that carries the person's answer.
+      const answer = inputResponse(ctx.mcpReq.inputResponses, APPROVAL_KEY);
+      const state = ctx.mcpReq.requestState<ApprovalState>();
+      if (answer.kind === "elicit" && state) {
+        const proposal = await guard.get(state.proposalId);
+        // The answer is for this proposal only: same tool, same arguments, same user.
+        if (!proposal || proposal.tool !== name || proposal.digest !== digestOf(name, args, actor)) {
+          return text("The approval does not match this call. Nothing was run.", true);
+        }
+        const parsed = answerSchema.safeParse(answer.content);
+        const approved = answer.action === "accept" && parsed.success && parsed.data.approve;
+        if (!approved) return describe(await guard.reject({ proposalId: proposal.id, actor }));
+        const result =
+          state.op === "retry"
+            ? await guard.retry({ proposalId: proposal.id, actor })
+            : await guard.approve({ proposalId: proposal.id, actor, digest: proposal.digest });
+        return describe(result);
+      }
+
+      // A write the limits would refuse is not put to the person: they would
+      // approve something that cannot run. It is counted when it runs.
+      if (kind === "write" && limits) {
+        const decision = limits.check(actor, name);
+        if (!decision.ok) {
+          await record(actor, name, kind, "limited", args, { limit: `${decision.rule.tools} ${decision.window}` });
+          return text(describeRefusal(decision, actor), true);
+        }
+      }
+
+      const result = await guard.call({ tool: name, input: args, actor, runId });
+      const elicit = approval === "elicit" && canElicit(server, ctx);
+
+      if (result.status === "pending_approval") {
+        if (!result.duplicate) onProposal?.(result.proposal);
+        if (elicit) {
+          return ask(ctx, { proposalId: result.proposal.id, op: "approve" }, prompt(result.proposal));
+        }
+      }
+      if (result.status === "failed" && result.proposalId && elicit) {
+        const proposal = await guard.get(result.proposalId);
+        if (proposal) {
+          return ask(
+            ctx,
+            { proposalId: proposal.id, op: "retry" },
+            `The last attempt failed: ${result.error}\nRetry it?\n\n${prompt(proposal)}`,
+          );
+        }
+      }
       return describe(result);
-    }
+    });
 
-    const result = await guard.call({ tool: name, input: args, actor, runId });
-    const elicit = approval === "elicit" && canElicit(server, ctx);
+    return server;
+  }
 
-    if (result.status === "pending_approval") {
-      if (!result.duplicate) onProposal?.(result.proposal);
-      if (elicit) {
-        return ask(ctx, { proposalId: result.proposal.id, op: "approve" }, prompt(result.proposal));
-      }
-    }
-    if (result.status === "failed" && result.proposalId && elicit) {
-      const proposal = await guard.get(result.proposalId);
-      if (proposal) {
-        return ask(
-          ctx,
-          { proposalId: proposal.id, op: "retry" },
-          `The last attempt failed: ${result.error}\nRetry it?\n\n${prompt(proposal)}`,
-        );
-      }
-    }
-    return describe(result);
-  });
-
-  return { server, guard, tools: proxied };
+  return { server: createServer(), createServer, guard, tools: proxied };
 }
