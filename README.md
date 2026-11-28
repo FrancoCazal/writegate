@@ -532,6 +532,16 @@ npm run bench:model # the benchmark with a model: see BENCHMARK.md
 The store tests also run against a Postgres server when `WRITEGATE_TEST_DATABASE_URL` names one,
 as CI does.
 
+## Documentation
+
+- [Architecture](docs/architecture.md): the parts, a write's path, a proposal's states, the store
+  contract, the AI SDK and MCP approval flows, and the gateway's checks, with diagrams.
+- [Setup](docs/setup.md): from installing to a first approved write, the proxy in Claude Desktop,
+  the gateway, both benchmarks, and what to do when something goes wrong.
+- [Decisions](docs/decisions/README.md): twelve notes, from why an approval names a proposal
+  instead of arguments to why the cache is off by default.
+- [Roadmap](docs/roadmap.md) and [the benchmark](BENCHMARK.md).
+
 ## License
 
 MIT

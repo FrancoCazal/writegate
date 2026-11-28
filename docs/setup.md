@@ -1,0 +1,216 @@
+# Setup
+
+From installing to a first approved write, then the MCP proxy in Claude Desktop, the gateway,
+and the benchmarks. The [README](../README.md) has every option; this is the order to try them.
+
+## 1. Install
+
+Node 22 or later. writegate is not on npm yet; npm builds it from GitHub on install:
+
+```bash
+npm install github:FrancoCazal/writegate zod
+```
+
+Then the packages for the parts you use:
+
+| Part | Also install |
+|---|---|
+| Vercel AI SDK adapter | `ai` |
+| MCP proxy and gateway | `@modelcontextprotocol/client` `@modelcontextprotocol/server` |
+| Postgres store | `pg`, or `@electric-sql/pglite` |
+
+To work on writegate itself:
+
+```bash
+git clone https://github.com/FrancoCazal/writegate && cd writegate
+npm ci
+npm run typecheck
+npm test
+```
+
+## 2. A first write
+
+A write tool, a proposal, an approval, and a second approval that runs nothing:
+
+```ts
+import { z } from "zod";
+import { createGuard, writeTool } from "writegate";
+
+const notes: string[] = [];
+const guard = createGuard({
+  tools: {
+    add_note: writeTool({
+      input: z.object({ text: z.string().min(1) }),
+      summarize: (input) => `Add the note "${input.text}"`,
+      execute: (input) => notes.push(input.text),
+    }),
+  },
+});
+
+const proposed = await guard.call({ tool: "add_note", input: { text: "hi" }, actor: "ana", runId: "r1" });
+if (proposed.status !== "pending_approval") throw new Error(proposed.status);
+
+const { id, digest } = proposed.proposal;
+console.log(await guard.approve({ proposalId: id, actor: "ana", digest })); // executed
+console.log(await guard.approve({ proposalId: id, actor: "ana", digest })); // executed, replayed: true
+console.log(notes); // [ "hi" ]
+```
+
+Proposals live in memory here. Every method answers with a `GuardResult` you can hand back to
+the model as the tool's result.
+
+## 3. Keep proposals in Postgres
+
+Needed as soon as more than one process answers approvals, which includes most web apps:
+
+```ts
+import pg from "pg";
+import { fromPgPool, PostgresStore } from "writegate/postgres";
+
+const store = new PostgresStore(fromPgPool(new pg.Pool({ connectionString: process.env.DATABASE_URL })));
+await store.migrate(); // writegate_proposals and writegate_events, once
+const guard = createGuard({ tools, store });
+```
+
+`tablePrefix` changes the tables' names. `new PostgresStore(new PGlite())` works for tests.
+
+## 4. In an AI SDK app
+
+`aiSdkTools` from `writegate/ai-sdk` returns `tools` and `toolApproval` for `streamText`; the
+[README](../README.md#vercel-ai-sdk) has a full route. Three things to get right:
+
+- `actor` comes from the session, never from the messages.
+- `runId` is the chat's ID, the same on every request of that chat.
+- The guard's store is shared by every request: the Postgres store in production.
+
+## 5. In front of MCP servers, in Claude Desktop
+
+Build a clone, then write a configuration. This one wraps the small notes server in
+`examples/`, which has a read (`list_notes`), a write (`add_note`) and a destructive tool
+(`clear_notes`), hidden here:
+
+```json
+{
+  "actor": "me",
+  "upstreams": {
+    "notes": {
+      "command": "node",
+      "args": ["/path/to/writegate/examples/notes-server.mjs"],
+      "trustReadOnlyHints": true,
+      "tools": { "clear_notes": "hide" }
+    }
+  }
+}
+```
+
+Use absolute paths, or `cwd` per upstream: the client decides the proxy's working directory.
+Then in `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "writegate": {
+      "command": "node",
+      "args": ["/path/to/writegate/dist/mcp/cli.js", "--config", "/path/to/notes.config.json"]
+    }
+  }
+}
+```
+
+Restart Claude Desktop and ask it to add a note. A client with form elicitation shows the
+arguments and the digest, and asks yes or no. Otherwise the model answers that the write is
+waiting: open the approval page, whose address with its token the proxy prints on stderr, in
+the client's MCP log:
+
+```
+[writegate] connected to notes
+[writegate] approval page: http://127.0.0.1:4319/?token=...
+[writegate] read  notes__list_notes
+[writegate] write notes__add_note
+[writegate] serving 2 tools for me
+```
+
+Approve there, and the model calling the tool again gets the result.
+
+## 6. As a gateway over HTTP
+
+One process, several people and agents, one key each. Create a key per user:
+
+```bash
+node dist/mcp/cli.js key ana
+```
+
+The key goes to Ana; the entry printed on stderr goes in `users`. Add `http`, the limits, the
+cache rules and the call log to the configuration; [`examples/gateway`](../examples/gateway) has
+Brave Search, Google Maps and Open-Meteo, each set to its provider's terms. Replace the example's
+hashes with your own, then:
+
+```bash
+BRAVE_API_KEY=... GOOGLE_MAPS_API_KEY=... node dist/mcp/cli.js --config examples/gateway/writegate.config.json
+```
+
+In PowerShell, set them first: `$env:BRAVE_API_KEY="..."`, and the same for Maps.
+
+Connect a client with the key. Claude Code:
+
+```bash
+claude mcp add --transport http writegate http://127.0.0.1:4330/mcp --header "Authorization: Bearer wg_..."
+```
+
+Usage, from the call log:
+
+```bash
+node dist/mcp/cli.js usage --config examples/gateway/writegate.config.json --month
+```
+
+To serve a team, put the gateway behind TLS and list its public name in `http.allowedHosts`.
+
+## 7. The benchmarks
+
+The deterministic one needs nothing and takes under a second:
+
+```bash
+npm run bench
+```
+
+The one with a real model needs a key for an OpenAI-compatible endpoint; NVIDIA's is the
+default. With Mistral Large 4, five runs of each task:
+
+```bash
+WRITEGATE_MODEL_API_KEY=nvapi-... \
+WRITEGATE_MODELS=mistralai/mistral-large-4-1t-a52b \
+WRITEGATE_RUNS=5 \
+npm run bench:model -- --write
+```
+
+In PowerShell:
+
+```powershell
+$env:WRITEGATE_MODEL_API_KEY="nvapi-..."
+$env:WRITEGATE_MODELS="mistralai/mistral-large-4-1t-a52b"
+$env:WRITEGATE_RUNS="5"
+npm run bench:model -- --write
+```
+
+`--write` puts the table in [BENCHMARK.md](../BENCHMARK.md#results-1). `WRITEGATE_MODEL_BASE_URL`
+points it at another endpoint, and `WRITEGATE_TASKS` picks tasks.
+
+## When something goes wrong
+
+| What you see | Why | What to do |
+|---|---|---|
+| `Invalid configuration:` and a list | A key the configuration does not know, or a wrong value | Fix each line listed |
+| `The environment variable X is not set.` | A `${X}` in `env` or `headers` | Set it in the proxy's environment |
+| An upstream does not connect | A relative path, resolved from a working directory the client chose | Absolute paths, or `cwd` on the upstream |
+| The model keeps saying it waits for approval, and no form appears | The client has no form elicitation | Approve on the page printed on stderr; over HTTP, use a client on the 2026-07-28 protocol |
+| `port 4319 is taken; using a free one` | Another proxy holds the page's port | Use the address printed next |
+| `The approval does not match this call. Nothing was run.` | The answer came back with other arguments, another tool or another user | Make the call again and approve the new prompt |
+| `Refused (stale)` | The tool's snapshot changed while the prompt waited | Make the call again: it is a new proposal on the new state |
+| `Refused (expired)` | Answered after `approvalTtlMinutes` (15) | Make the call again |
+| `Refused (write_limit)` | The run has 20 live writes | Raise `maxWritesPerSession`, or start a new run; over HTTP, a run is the user's UTC day |
+| `Rate limit: ... The next call fits in 23 s.` | A rule in `limits` | Wait, or change the rule |
+| `warning: without a callLog, daily and monthly limits start from zero on every restart` | No `callLog` | Add `"callLog": { "file": "writegate-calls.jsonl" }` |
+| `warning: listening on ..., but only localhost names pass the Host check` | `http.host` is not loopback | List the gateway's names in `http.allowedHosts` |
+| 401 from the gateway | No key, or one whose hash is not in `users` | Send `Authorization: Bearer wg_...`; check the entry `key` printed |
+| A user gets "No such tool." for a tool that exists | It is outside their `tools` patterns | Add the pattern to that user |
+| A write retried after a timeout happened twice downstream | The upstream ignores the idempotency key | Have it read `_meta["writegate/idempotencyKey"]`, or do not retry that tool |
