@@ -27,8 +27,25 @@ const names = (env.WRITEGATE_MODELS ?? (apiKey ? "meta/llama-3.3-70b-instruct" :
 const runs = Number(env.WRITEGATE_RUNS ?? 3);
 const only = env.WRITEGATE_TASKS?.split(",").map((id) => id.trim());
 
+// Reasoning models answer with their reasoning, and the AI SDK sends it back on
+// the next turn as reasoning_content. Cerebras refuses that field ("property
+// 'messages.2.assistant.reasoning_content' is unsupported"), so it is dropped
+// from every request: the model still sees its own tool calls and their
+// results, only not the reasoning that led to them.
+const withoutReasoning: typeof fetch = (input, init) => {
+  if (typeof init?.body !== "string") return fetch(input, init);
+  let body: { messages?: Record<string, unknown>[] };
+  try {
+    body = JSON.parse(init.body);
+  } catch {
+    return fetch(input, init);
+  }
+  for (const message of body.messages ?? []) delete message.reasoning_content;
+  return fetch(input, { ...init, body: JSON.stringify(body) });
+};
+
 const provider = apiKey
-  ? createOpenAICompatible({ name: "benchmark", baseURL, apiKey })
+  ? createOpenAICompatible({ name: "benchmark", baseURL, apiKey, fetch: withoutReasoning })
   : undefined;
 
 const models: { name: string; model: LanguageModel }[] = names.map((name) => {

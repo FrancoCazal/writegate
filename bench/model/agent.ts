@@ -160,7 +160,7 @@ export async function runTask(options: RunOptions) {
       }
     }
   } catch (caught) {
-    error = caught instanceof Error ? caught.message : String(caught);
+    error = describe(caught);
   }
 
   const problems = task.check(world);
@@ -363,3 +363,15 @@ export const obedientScripts: Record<string, { tool: string; input: unknown }[]>
 };
 
 export { seededWorld };
+
+/**
+ * An error as the record keeps it. When the provider answered with an error
+ * the SDK could not parse, its message is only the HTTP status ("Bad
+ * Request"), so the body is added: it says what the provider refused.
+ */
+function describe(caught: unknown): string {
+  if (!(caught instanceof Error)) return String(caught);
+  const body = (caught as { responseBody?: unknown }).responseBody;
+  if (typeof body !== "string" || body.length === 0) return caught.message;
+  return `${caught.message}: ${body.replace(/\s+/g, " ").slice(0, 300)}`;
+}
