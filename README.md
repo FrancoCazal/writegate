@@ -1,3 +1,5 @@
+![writegate](docs/brand/banner-1280x320.png)
+
 # writegate
 
 A safety layer for the writes an AI agent makes. A tool call that changes something is checked,
