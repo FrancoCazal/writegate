@@ -55,9 +55,13 @@ export interface McpProxyOptions {
   /** Who the proxy acts for. On stdio, one fixed user; over HTTP, read it from `ctx.http.authInfo`. */
   actor: string | ((ctx: ServerContext) => string);
   /** "elicit" (default): ask the person through the client when the client
-   *  supports form elicitation, and fall back to "external" when it does not.
+   *  supports form elicitation and the caller may answer the proposal, and
+   *  fall back to "external" otherwise.
    *  "external": return the proposal, and approve it elsewhere through `guard`. */
   approval?: "elicit" | "external";
+  /** Where a person approves a waiting write, named in the answer the model
+   *  gets: the gateway's approval page. Never a URL that carries a token. */
+  approvalUrl?: string | (() => string | undefined);
   /** Options of the guard, except the tools, which come from the upstreams. */
   guard?: Omit<GuardOptions, "tools">;
   serverInfo?: { name: string; version: string };
@@ -155,25 +159,28 @@ function kindOf(policy: Exclude<ToolPolicy, "hide">): "read" | "write" {
 }
 
 /** What the model reads. Never the guard's internal objects. */
-function describe(result: GuardResult): CallToolResult {
+function describe(result: GuardResult, approvalUrl?: string): CallToolResult {
   switch (result.status) {
     case "executed":
       return result.output as CallToolResult;
     case "pending_approval": {
       const { proposal } = result;
+      const where = approvalUrl ? ` on the approval page, ${approvalUrl}` : "";
       return text(
         [
           `Waiting for approval. Nothing has run yet.`,
           `Proposal ${proposal.id}: ${proposal.summary ?? proposal.tool}.`,
           `It expires at ${proposal.expiresAt.toISOString()}.`,
-          `Ask the user to approve it. Calling this tool again with the same arguments returns its result once it ran.`,
+          `Ask the user to approve it${where}. Calling this tool again with the same arguments returns its result once it ran.`,
         ].join("\n"),
       );
     }
     case "in_progress":
       return text(`Proposal ${result.proposalId} is running. Call the tool again for its result.`);
-    case "failed":
-      return text(`The action failed: ${result.error}`, true);
+    case "failed": {
+      const retry = approvalUrl && result.proposalId ? `\nA person can retry it on the approval page, ${approvalUrl}.` : "";
+      return text(`The action failed: ${result.error}${retry}`, true);
+    }
     case "denied": {
       const issues = (result.issues ?? []).map((issue) => `- ${issue.code}: ${issue.message}`);
       return text([`Refused (${result.reason}): ${result.message}`, ...issues].join("\n"), true);
@@ -202,6 +209,8 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
   const { upstreams, approval = "elicit", onProposal, access, limits, cache, log } = options;
   const resolveActor =
     typeof options.actor === "string" ? () => options.actor as string : options.actor;
+  const approvalUrl = () =>
+    typeof options.approvalUrl === "function" ? options.approvalUrl() : options.approvalUrl;
   // One run per proxy on stdio: a call made twice on the same connection is one proposal.
   const connectionRun = `run:${randomUUID()}`;
   const resolveRun = options.runId ?? ((ctx: ServerContext) => ctx.sessionId ?? connectionRun);
@@ -332,7 +341,7 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
   const allowed = (actor: string, tool: string) => access === undefined || access(actor, tool);
 
   function createServer(): Server {
-    const server = new Server(options.serverInfo ?? { name: "writegate-mcp", version: "0.4.0" }, {
+    const server = new Server(options.serverInfo ?? { name: "writegate-mcp", version: "0.5.0" }, {
       capabilities: { tools: {} },
       requestState: { verify: codec.verify },
     });
@@ -393,15 +402,21 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
 
       const result = await guard.call({ tool: name, input: args, actor, runId });
       const elicit = approval === "elicit" && canElicit(server, ctx);
+      // The client is asked only when its user may answer: an agent whose
+      // writes a person approves gets "waiting", and the person the page.
+      const answerable = async (proposalId: string) => {
+        const proposal = await guard.get(proposalId);
+        return proposal && (await guard.canApprove(actor, proposal)) ? proposal : undefined;
+      };
 
       if (result.status === "pending_approval") {
         if (!result.duplicate) onProposal?.(result.proposal);
-        if (elicit) {
+        if (elicit && (await answerable(result.proposal.id))) {
           return ask(ctx, { proposalId: result.proposal.id, op: "approve" }, prompt(result.proposal));
         }
       }
       if (result.status === "failed" && result.proposalId && elicit) {
-        const proposal = await guard.get(result.proposalId);
+        const proposal = await answerable(result.proposalId);
         if (proposal) {
           return ask(
             ctx,
@@ -410,7 +425,7 @@ export async function createMcpProxy(options: McpProxyOptions): Promise<McpProxy
           );
         }
       }
-      return describe(result);
+      return describe(result, approvalUrl());
     });
 
     return server;

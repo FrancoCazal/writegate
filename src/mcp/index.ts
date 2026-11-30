@@ -2,6 +2,8 @@ export { createMcpProxy } from "./proxy.js";
 export type { McpProxy, McpProxyOptions, ProxiedTool, ToolArgs, ToolPolicy, Upstream } from "./proxy.js";
 export { actorFromKey, serveHttp } from "./http.js";
 export type { GatewayHttp, GatewayHttpOptions } from "./http.js";
+export { createApprovalHandler } from "./approval-http.js";
+export type { ApprovalHandler, ApprovalHandlerOptions } from "./approval-http.js";
 export { generateKey, hashKey, KEY_PREFIX, keyVerifier } from "./keys.js";
 export type { KeyHolder } from "./keys.js";
 export { describeRefusal, RateLimiter } from "./limits.js";

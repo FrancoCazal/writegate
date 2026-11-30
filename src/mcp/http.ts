@@ -10,6 +10,7 @@ import {
   requireBearerAuth,
   type ServerContext,
 } from "@modelcontextprotocol/server";
+import type { ApprovalHandler } from "./approval-http.js";
 import type { McpProxy } from "./proxy.js";
 
 /**
@@ -37,6 +38,9 @@ export interface GatewayHttpOptions {
    *  browser send no `Origin`, and a page on another site must not reach the
    *  gateway with someone's key. */
   allowedOrigins?: string[];
+  /** The approval page, from `createApprovalHandler`, served on its own path
+   *  after the `Host` check. It accepts forms only from itself. */
+  approvals?: ApprovalHandler;
 }
 
 export interface GatewayHttp {
@@ -72,7 +76,12 @@ function toWebRequest(req: IncomingMessage, base: string, signal: AbortSignal): 
 /** Writes a web `Response` out, streaming it: an SSE answer arrives event by event. */
 async function sendWebResponse(res: ServerResponse, response: Response): Promise<void> {
   res.statusCode = response.status;
-  response.headers.forEach((value, name) => res.setHeader(name, value));
+  response.headers.forEach((value, name) => {
+    if (name !== "set-cookie") res.setHeader(name, value);
+  });
+  // Each cookie is its own header line; joined, a browser would read one.
+  const cookies = response.headers.getSetCookie();
+  if (cookies.length > 0) res.setHeader("set-cookie", cookies);
   if (!response.body) {
     res.end();
     return;
@@ -89,11 +98,14 @@ async function sendWebResponse(res: ServerResponse, response: Response): Promise
 }
 
 export async function serveHttp(options: GatewayHttpOptions): Promise<GatewayHttp> {
-  const { proxy, verifier } = options;
+  const { proxy, verifier, approvals } = options;
   const host = options.host ?? "127.0.0.1";
   const path = options.path ?? "/mcp";
   const allowedHosts = options.allowedHosts ?? localhostAllowedHostnames();
   const allowedOrigins = options.allowedOrigins ?? [];
+  if (approvals?.handles(new URL(path, "http://localhost"))) {
+    throw new Error(`The approval page's path ${approvals.path} covers the MCP endpoint's, ${path}.`);
+  }
   const gate = requireBearerAuth({ verifier });
   // A fresh server instance per request, over the proxy's shared tools,
   // guard, limits and cache.
@@ -108,6 +120,9 @@ export async function serveHttp(options: GatewayHttpOptions): Promise<GatewayHtt
     const badHost = hostHeaderValidationResponse(request, allowedHosts);
     if (badHost) return badHost;
     if (url.pathname === "/healthz" && request.method === "GET") return new Response("ok\n");
+    // The page signs people in with their key itself, and checks that its
+    // forms come from its own origin rather than from `allowedOrigins`.
+    if (approvals?.handles(url)) return approvals.handle(request);
     if (url.pathname !== path) return new Response("Not found\n", { status: 404 });
     const badOrigin = originValidationResponse(request, allowedOrigins);
     if (badOrigin) return badOrigin;

@@ -354,6 +354,20 @@ describe("the gateway configuration", () => {
     ).toThrow(/limits\.0\.timeZone: an IANA time zone/);
   });
 
+  it("takes who approves a user's writes, and the gateway's public address", () => {
+    const config = parseConfig({
+      upstreams: { a: { command: "x" } },
+      http: { publicUrl: "https://writegate.example.com" },
+      users: { ana: { keyHash }, agent: { keyHash: hashKey(generateKey()), approvers: ["ana"] } },
+    });
+    expect(config.http?.publicUrl).toBe("https://writegate.example.com");
+    expect(config.users.agent?.approvers).toEqual(["ana"]);
+    expect(config.users.ana?.approvers).toBeUndefined();
+    expect(() =>
+      parseConfig({ upstreams: { a: { command: "x" } }, users: { agent: { keyHash, approvers: ["nobody"] } } }),
+    ).toThrow(/users\.agent\.approvers: "nobody" is not a user/);
+  });
+
   it("takes a zone per limit rule", () => {
     const config = parseConfig({
       upstreams: { a: { command: "x" } },

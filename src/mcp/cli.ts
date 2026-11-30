@@ -7,6 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { MemoryStore } from "../memory-store.js";
+import { type ApprovalHandler, createApprovalHandler } from "./approval-http.js";
 import { type ApprovalPage, startApprovalPage } from "./approval-page.js";
 import { ReadCache } from "./cache.js";
 import { CallLog, readCallLog, reachedUpstream, summarizeUsage, type UsageRow } from "./call-log.js";
@@ -24,7 +25,7 @@ import { createMcpProxy, type Upstream } from "./proxy.js";
 // On stdio, stdout carries the protocol: everything this process says goes
 // to stderr.
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const log = (message: string) => process.stderr.write(`[writegate] ${message}\n`);
 
 function flag(name: string): string | undefined {
@@ -111,21 +112,34 @@ async function serve() {
 
   if (config.http) {
     const users = config.users;
+    const verifier = keyVerifier(Object.entries(users).map(([name, user]) => ({ name, keyHash: user.keyHash })));
+    // A user's writes are approved by the user, unless the configuration names others.
+    const approversOf = (user: string) => users[user]?.approvers ?? [user];
+    let approvals: ApprovalHandler | undefined;
+    let pageUrl: string | undefined;
     const proxy = await createMcpProxy({
       ...shared,
+      guard: { ...guardOptions, canApprove: (actor, proposal) => approversOf(proposal.actor).includes(actor) },
       actor: actorFromKey,
       access: (actor, tool) => matchesAny(users[actor]?.tools ?? [], tool),
       // Writes are deduplicated and capped per user and UTC day.
       runId: (_ctx, actor) => `http:${actor}:${new Date().toISOString().slice(0, 10)}`,
+      approvalUrl: () => pageUrl,
+      onProposal: (proposal) => {
+        approvals?.track(proposal);
+        if (approvals) log(`waiting for approval: ${proposal.summary ?? proposal.tool}, for ${proposal.actor}`);
+      },
     });
+    if (config.approvalPage !== false) approvals = createApprovalHandler({ guard: proxy.guard, verifier });
     const http = await serveHttp({
       proxy,
-      verifier: keyVerifier(Object.entries(users).map(([name, user]) => ({ name, keyHash: user.keyHash }))),
+      verifier,
       host: config.http.host,
       port: config.http.port,
       path: config.http.path,
       allowedOrigins: config.http.allowedOrigins,
       ...(config.http.allowedHosts ? { allowedHosts: config.http.allowedHosts } : {}),
+      ...(approvals ? { approvals } : {}),
     });
     closers.push(http.close);
     const loopback = ["127.0.0.1", "localhost", "::1"].includes(config.http.host);
@@ -133,9 +147,20 @@ async function serve() {
       log(`warning: listening on ${config.http.host}, but only localhost names pass the Host check; list this gateway's names in http.allowedHosts`);
     }
     for (const tool of proxy.tools) log(`${tool.kind.padEnd(5)} ${tool.name}`);
-    for (const [name, user] of Object.entries(users)) log(`user ${name}: ${user.tools.join(", ")}`);
+    for (const [name, user] of Object.entries(users)) {
+      const approvers = user.approvers ? ` (writes approved by ${user.approvers.join(", ")})` : "";
+      log(`user ${name}: ${user.tools.join(", ")}${approvers}`);
+    }
+    if (approvals) {
+      pageUrl = new URL(approvals.path, config.http.publicUrl ?? http.url).href;
+      log(`approval page: ${pageUrl}`);
+    }
     if (proxy.tools.some((tool) => tool.kind === "write")) {
-      log("writes over HTTP are approved in the client, which must support form elicitation");
+      log(
+        approvals
+          ? "writes over HTTP are approved in the client, with form elicitation, or on the approval page"
+          : "writes over HTTP are approved in the client, which must support form elicitation",
+      );
     }
     log(`serving ${proxy.tools.length} tools at ${http.url}`);
   } else {

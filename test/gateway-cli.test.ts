@@ -107,6 +107,65 @@ describe("writegate-mcp as a gateway", () => {
     expect(usage.stdout).toContain("Estimated cost: 0.0050 USD");
   }, 60_000);
 
+  it("serves the approval page, where a person approves an agent's write", async () => {
+    const ana = (await run(["key", "ana"])).stdout.trim();
+    const agent = (await run(["key", "agent"])).stdout.trim();
+    const dir = await mkdtemp(join(tmpdir(), "writegate-cli-"));
+    const config = join(dir, "writegate.config.json");
+    await writeFile(
+      config,
+      JSON.stringify({
+        upstreams: { notes: { command: process.execPath, args: [NOTES], trustReadOnlyHints: true, tools: { clear_notes: "hide" } } },
+        http: { port: 0 },
+        users: {
+          ana: { keyHash: hashKey(ana) },
+          agent: { keyHash: hashKey(agent), tools: ["notes__*"], approvers: ["ana"] },
+        },
+      }),
+    );
+
+    const gateway = await start(config);
+    const page = /approval page: (\S+)/.exec(gateway.stderr())?.[1] ?? "";
+    expect(page).toBe(new URL("/approvals", gateway.url).href);
+    expect(gateway.stderr()).toContain("user agent: notes__* (writes approved by ana)");
+
+    const client = await connect(gateway.url, agent);
+    const add = () => client.callTool({ name: "notes__add_note", arguments: { text: "from the agent" } });
+    expect(textOf(await add())).toContain(`Ask the user to approve it on the approval page, ${page}.`);
+
+    // ana, in a browser: sign in with her key, then approve the one waiting write.
+    const jar = new Map<string, string>();
+    const keep = (response: Response) => {
+      for (const line of response.headers.getSetCookie()) {
+        const pair = line.split(";")[0] ?? "";
+        jar.set(pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1));
+      }
+      return response;
+    };
+    const headers = () => ({ cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; ") });
+    const get = async () => keep(await fetch(page, { headers: headers() })).text();
+    const post = async (path: string, fields: Record<string, string>) =>
+      keep(
+        await fetch(new URL(path, page), {
+          method: "POST",
+          redirect: "manual",
+          body: new URLSearchParams(fields),
+          headers: { ...headers(), origin: new URL(page).origin },
+        }),
+      );
+    const field = (html: string, name: string) => new RegExp(`name="${name}" value="([^"]+)"`).exec(html)?.[1] ?? "";
+    const signIn = await get();
+    expect((await post("/approvals/sign-in", { sign_in: field(signIn, "sign_in"), key: ana })).status).toBe(303);
+    const list = await get();
+    expect(list).toContain("proposed by agent");
+    const action = /action="([^"]+\/approve)"/.exec(list)?.[1] ?? "";
+    expect((await post(action, { csrf: field(list, "csrf"), digest: field(list, "digest") })).status).toBe(303);
+
+    expect(textOf(await add())).toBe("Added note 1.");
+    await client.close();
+    await stop(gateway.child);
+  }, 60_000);
+
   it("refuses to serve over HTTP without a user", async () => {
     const dir = await mkdtemp(join(tmpdir(), "writegate-cli-"));
     const config = join(dir, "writegate.config.json");

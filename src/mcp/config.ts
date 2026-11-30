@@ -55,6 +55,10 @@ const user = z.object({
   keyHash: z.string().regex(/^sha256:[0-9a-f]{64}$/, "a keyHash from `writegate-mcp key <name>`"),
   /** Tool patterns the user may list and call. Default: all. */
   tools: z.array(z.string().min(1)).default(["*"]),
+  /** Who may approve this user's writes, by name. Default: the user. A list
+   *  without the user, as for an agent, leaves its writes to those people,
+   *  on the approval page. */
+  approvers: z.array(z.string().min(1)).min(1).optional(),
 });
 
 export const configSchema = z
@@ -62,7 +66,8 @@ export const configSchema = z
     /** The user the proxy acts for on stdio. Default: the operating system user. */
     actor: z.string().min(1).optional(),
     approval: z.enum(["elicit", "external"]).default("elicit"),
-    /** The local approval page, for clients that cannot show a form. */
+    /** The approval page, for clients that cannot show a form: on stdio a
+     *  local page on `port`, over HTTP `/approvals` on the gateway itself. */
     approvalPage: z
       .union([z.literal(false), z.object({ port: z.number().int().min(0).max(65535).default(4319) })])
       .default({ port: 4319 }),
@@ -89,6 +94,9 @@ export const configSchema = z
         path: z.string().startsWith("/").default("/mcp"),
         allowedHosts: z.array(z.string()).optional(),
         allowedOrigins: z.array(z.string()).default([]),
+        /** The address people reach the gateway at, behind TLS:
+         *  `https://writegate.example.com`. The approval page is named from it. */
+        publicUrl: z.string().url().optional(),
       })
       .optional(),
     /** Who may use the gateway, by name. Each has an API key. */
@@ -117,9 +125,14 @@ export const configSchema = z
         message: "serving over http needs at least one user; make a key with `writegate-mcp key <name>`",
       });
     }
-    for (const name of Object.keys(value.users)) {
+    for (const [name, user] of Object.entries(value.users)) {
       if (!NAME.test(name)) {
         ctx.addIssue({ code: "custom", path: ["users", name], message: "a user name may only have letters, digits, _ and -" });
+      }
+      for (const approver of user.approvers ?? []) {
+        if (!Object.hasOwn(value.users, approver)) {
+          ctx.addIssue({ code: "custom", path: ["users", name, "approvers"], message: `"${approver}" is not a user` });
+        }
       }
     }
   });
