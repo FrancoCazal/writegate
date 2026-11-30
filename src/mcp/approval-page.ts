@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Guard } from "../guard.js";
 import type { Proposal, ProposalView } from "../types.js";
+import { escapeHtml, layout, PAGE_HEADERS, proposalList } from "./approval-html.js";
 
 export interface ApprovalPageOptions {
   guard: Guard;
@@ -20,43 +21,13 @@ export interface ApprovalPage {
   close(): Promise<void>;
 }
 
-const escape = (value: string) =>
-  value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
-
 function page(proposals: Proposal[], token: string): string {
-  const rows = proposals
-    .map((proposal) => {
-      const waiting = proposal.status === "pending";
-      const action = (verb: string, label: string) =>
-        `<form method="post" action="/proposals/${encodeURIComponent(proposal.id)}/${verb}">` +
-        `<input type="hidden" name="token" value="${escape(token)}">` +
-        `<input type="hidden" name="digest" value="${escape(proposal.digest)}">` +
-        `<button class="${verb}">${label}</button></form>`;
-      return `<article class="${escape(proposal.status)}">
-  <header><strong>${escape(proposal.summary ?? proposal.tool)}</strong><span>${escape(proposal.status)}</span></header>
-  <pre>${escape(JSON.stringify(proposal.input, null, 2))}</pre>
-  <p class="meta">${escape(proposal.tool)} · digest ${escape(proposal.digest.slice(0, 12))} · ${
-    waiting ? `expires ${escape(proposal.expiresAt.toISOString())}` : escape(proposal.error ?? "")
-  }</p>
-  ${waiting ? `<div class="actions">${action("approve", "Approve")}${action("reject", "Reject")}</div>` : ""}
-</article>`;
-    })
-    .join("\n");
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="5"><title>writegate approvals</title>
-<style>
-:root{color-scheme:light dark;--bg:#fafaf9;--fg:#1c1917;--muted:#78716c;--card:#fff;--line:#e7e5e4;--ok:#15803d;--no:#b91c1c}
-@media (prefers-color-scheme:dark){:root{--bg:#1c1917;--fg:#f5f5f4;--muted:#a8a29e;--card:#292524;--line:#44403c}}
-body{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;margin:0 auto;max-width:720px;padding:24px 16px}
-h1{font-size:20px;margin:0 0 16px}article{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin:0 0 12px}
-article:not(.pending){opacity:.6}header{display:flex;justify-content:space-between;gap:12px}header span{color:var(--muted)}
-pre{overflow:auto;font-size:13px;background:var(--bg);padding:8px;border-radius:6px}.meta{color:var(--muted);font-size:13px;margin:0}
-.actions{display:flex;gap:8px;margin-top:12px}form{margin:0}button{border:0;border-radius:6px;padding:8px 16px;color:#fff;font:inherit;cursor:pointer}
-.approve{background:var(--ok)}.reject{background:var(--no)}
-</style></head><body><h1>Writes waiting for approval</h1>
-${rows || `<p class="meta">Nothing yet. Writes the agent proposes appear here.</p>`}
-</body></html>`;
+  const list = proposalList(proposals, {
+    base: "",
+    fields: { token },
+    empty: "Nothing yet. Writes the agent proposes appear here.",
+  });
+  return layout("writegate approvals", `<h1>Writes waiting for approval</h1>\n${list}`, { refresh: true });
 }
 
 async function body(request: IncomingMessage): Promise<URLSearchParams> {
@@ -84,13 +55,7 @@ export async function startApprovalPage(options: ApprovalPageOptions): Promise<A
     timingSafeEqual(Buffer.from(candidate), Buffer.from(token));
 
   const send = (response: ServerResponse, status: number, html: string) => {
-    response.writeHead(status, {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-      "x-frame-options": "DENY",
-      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
-      "referrer-policy": "no-referrer",
-    });
+    response.writeHead(status, PAGE_HEADERS);
     response.end(html);
   };
 
@@ -104,7 +69,7 @@ export async function startApprovalPage(options: ApprovalPageOptions): Promise<A
         );
         return send(response, 200, page(proposals.reverse(), token));
       }
-      const match = /^\/proposals\/([^/]+)\/(approve|reject)$/.exec(url.pathname);
+      const match = /^\/proposals\/([^/]+)\/(approve|reject|retry)$/.exec(url.pathname);
       if (request.method === "POST" && match) {
         const form = await body(request);
         if (!authorized(form.get("token"))) return send(response, 403, "Forbidden");
@@ -112,6 +77,8 @@ export async function startApprovalPage(options: ApprovalPageOptions): Promise<A
         const digest = form.get("digest") ?? undefined;
         if (match[2] === "approve") {
           await guard.approve({ proposalId, actor, ...(digest ? { digest } : {}) });
+        } else if (match[2] === "retry") {
+          await guard.retry({ proposalId, actor });
         } else {
           await guard.reject({ proposalId, actor });
         }
@@ -120,7 +87,7 @@ export async function startApprovalPage(options: ApprovalPageOptions): Promise<A
       }
       send(response, 404, "Not found");
     } catch (error) {
-      send(response, 500, escape(error instanceof Error ? error.message : String(error)));
+      send(response, 500, escapeHtml(error instanceof Error ? error.message : String(error)));
     }
   });
 

@@ -61,6 +61,9 @@ export interface Guard {
   /** Runs a failed proposal again, with the idempotency key of its first attempt. */
   retry(request: { proposalId: string; actor: string }): Promise<GuardResult>;
   get(proposalId: string): Promise<Proposal | undefined>;
+  /** Whether `actor` may approve, reject or retry this proposal, by the
+   *  guard's `canApprove`. An approval page lists what this allows. */
+  canApprove(actor: string, proposal: Proposal): Promise<boolean>;
   /** The proposal that the call with this `callId` became in this run. The
    *  first one recorded stands. */
   findCall(request: { runId: string; callId: string }): Promise<Proposal | undefined>;
@@ -439,5 +442,14 @@ export function createGuard(options: GuardOptions): Guard {
     return undefined;
   }
 
-  return { call, approve, reject, retry, findCall, get: (id) => store.get(id), store };
+  return {
+    call,
+    approve,
+    reject,
+    retry,
+    findCall,
+    get: (id) => store.get(id),
+    canApprove: async (actor, proposal) => canApprove(actor, proposal),
+    store,
+  };
 }

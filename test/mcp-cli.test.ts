@@ -39,11 +39,18 @@ describe("the approval page", () => {
 
   async function setup() {
     const ran: string[] = [];
+    const failing = { next: false };
     const guard = createGuard({
       tools: {
         post: writeTool({
           input: z.object({ text: z.string() }),
-          execute: (input) => ran.push(input.text),
+          execute: (input) => {
+            if (failing.next) {
+              failing.next = false;
+              throw new Error("storage unavailable");
+            }
+            return ran.push(input.text);
+          },
         }),
       },
     });
@@ -62,7 +69,7 @@ describe("the approval page", () => {
         body: new URLSearchParams(form),
         redirect: "manual",
       });
-    return { ran, url, token, guard, propose, post };
+    return { ran, url, token, guard, propose, post, failing };
   }
 
   it("refuses every request without the token", async () => {
@@ -91,6 +98,19 @@ describe("the approval page", () => {
     await t.post(`/proposals/${second.id}/reject`, { token: t.token });
     expect(t.ran).toEqual(["one"]);
     expect((await t.guard.get(second.id))?.status).toBe("rejected");
+  });
+
+  it("retries a write that failed", async () => {
+    const t = await setup();
+    t.failing.next = true;
+    const proposal = await t.propose("one");
+    await t.post(`/proposals/${proposal.id}/approve`, { token: t.token, digest: proposal.digest });
+    const html = await (await fetch(t.url)).text();
+    expect(html).toContain("storage unavailable");
+    expect(html).toContain(`/proposals/${proposal.id}/retry`);
+    expect((await t.post(`/proposals/${proposal.id}/retry`, { token: t.token })).status).toBe(303);
+    expect(t.ran).toEqual(["one"]);
+    expect((await t.guard.get(proposal.id))?.status).toBe("executed");
   });
 
   it("refuses an approval of another digest", async () => {
