@@ -261,6 +261,48 @@ describe("aiSdkTools", () => {
     expect(t.posts).toEqual([]);
   });
 
+  // Why the adapter cannot mark a declined proposal rejected: in the SDK this
+  // repository uses, a decline reaches neither the tool nor its approval
+  // function. The SDK answers the model itself.
+  it("is not told when the person declines, so the proposal stays pending until it expires", async () => {
+    const t = setup();
+    const set = aiSdkTools({ guard: t.guard, tools: t.definitions, actor: "ana", runId: "r" });
+    const publish = set.tools.publish;
+    const askFor = set.toolApproval.publish;
+    if (!publish?.execute || !askFor) throw new Error("expected the publish tool");
+    const execute = publish.execute;
+    const calls = { approval: 0, execute: 0 };
+    const watched: ReturnType<typeof aiSdkTools> = {
+      tools: {
+        ...set.tools,
+        publish: {
+          ...publish,
+          execute: (input, options) => {
+            calls.execute += 1;
+            return execute(input, options);
+          },
+        },
+      },
+      toolApproval: {
+        publish: (input, options) => {
+          calls.approval += 1;
+          return askFor(input, options);
+        },
+      },
+    };
+    const model = modelCalling("publish", { text: "hi" });
+    const messages: Messages = [{ role: "user", content: "publish hi" }];
+    const [request] = approvalRequests(await step(model, watched, messages));
+    expect(calls).toEqual({ approval: 1, execute: 0 });
+
+    answer(messages, request?.approvalId ?? "", false);
+    const second = await step(model, watched, messages);
+    expect(toolOutputs(second)).toEqual([{ executionDenied: undefined }]);
+    expect(calls).toEqual({ approval: 1, execute: 0 });
+    expect((await t.guard.findCall({ runId: "r", callId: "call-1" }))?.status).toBe("pending");
+    expect(t.posts).toEqual([]);
+  });
+
   it("does not ask about a call the tool's rules refuse", async () => {
     const t = setup();
     const set = aiSdkTools({ guard: t.guard, tools: t.definitions, actor: "ana", runId: "r" });
