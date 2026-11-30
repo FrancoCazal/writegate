@@ -12,11 +12,13 @@ flowchart TB
   app["Your app<br/>Vercel AI SDK"]
   client["MCP client<br/>Claude Desktop · Cursor"]
   team["People and agents<br/>over HTTP, one key each"]
+  browser["A person approving<br/>in a browser"]
 
   subgraph wg["writegate"]
     adapter["AI SDK adapter<br/>writegate/ai-sdk"]
     proxy["MCP proxy<br/>writegate/mcp"]
     gateway["Gateway<br/>keys · limits · cache · call log"]
+    page["Approval page<br/>/approvals"]
     guard["Guard, the core"]
     store[("Store<br/>memory or Postgres")]
   end
@@ -27,9 +29,11 @@ flowchart TB
   app --> adapter
   client -- "stdio" --> proxy
   team -- "HTTP" --> gateway
+  browser -- "HTTP, the same key" --> page
   gateway --> proxy
   adapter --> guard
   proxy --> guard
+  page --> guard
   guard <--> store
   guard -- "reads, approved writes" --> tools
   guard -- "reads, approved writes" --> upstreams
@@ -37,16 +41,18 @@ flowchart TB
 
 | Part | Where | What it does |
 |---|---|---|
-| Guard | `src/guard.ts` | `call`, `approve`, `reject`, `retry`, `findCall`: every decision about a tool call |
+| Guard | `src/guard.ts` | `call`, `approve`, `reject`, `retry`, `findCall`, `canApprove`: every decision about a tool call |
 | Digest | `src/digest.ts` | Canonical JSON and SHA-256: the digest of a write, the hash of a snapshot |
 | Memory store | `src/memory-store.ts` | Proposals and the audit log in one process, the default |
 | Postgres store | `src/postgres/index.ts` | The same contract in two tables, safe with several processes |
 | AI SDK adapter | `src/ai-sdk/index.ts` | `aiSdkTools`: writegate tools as AI SDK tools, writes through the SDK's approval flow |
 | MCP proxy | `src/mcp/proxy.ts` | An MCP server in front of other MCP servers; asks for approval with a form in the client |
-| Approval page | `src/mcp/approval-page.ts` | A page on `127.0.0.1` for clients that cannot show a form |
-| HTTP server | `src/mcp/http.ts` | The proxy over Streamable HTTP: `Host` and `Origin` checks, bearer keys |
+| Local approval page | `src/mcp/approval-page.ts` | On stdio, a page on `127.0.0.1` for clients that cannot show a form |
+| Gateway's approval page | `src/mcp/approval-http.ts` | `/approvals` on the gateway: sign-in with a key, sessions, the writes each person may answer |
+| Page markup | `src/mcp/approval-html.ts` | The HTML and security headers both pages share |
+| HTTP server | `src/mcp/http.ts` | The proxy over Streamable HTTP: `Host` and `Origin` checks, bearer keys, the approval page's path |
 | Keys | `src/mcp/keys.ts` | `wg_` keys, kept as SHA-256 hashes |
-| Limits | `src/mcp/limits.ts` | Calls per minute, hour, day and month, per user or for everyone |
+| Limits | `src/mcp/limits.ts` | Calls per minute, hour, day and month, per user or for everyone, days and months in a rule's zone |
 | Cache | `src/mcp/cache.ts` | Answers to reads, only for the tools a rule names |
 | Call log | `src/mcp/call-log.ts` | One JSON line per call; usage reports; the counts a restart reads back |
 | CLI | `src/mcp/cli.ts` | `writegate-mcp`: serve, `key`, `usage` |
@@ -191,7 +197,7 @@ sequenceDiagram
   C->>P: tools/call notes__add_note
   P->>G: guard.call
   G-->>P: pending, proposal p1
-  alt the client can show a form
+  alt the client can show a form, and its user may answer p1
     P-->>C: input required: approve? with the arguments and the digest
     C->>P: tools/call again, with the answer and the signed state
     P->>P: same user, tool and arguments as p1?
@@ -201,8 +207,8 @@ sequenceDiagram
     G-->>P: executed
     P-->>C: the upstream's result
   else it cannot
-    P-->>C: waiting for approval, nothing ran
-    Note over P: the approval page lists p1
+    P-->>C: waiting for approval, nothing ran, and the page's address
+    Note over P: the approval page lists p1 for those who may answer it
   end
 ```
 
@@ -221,6 +227,7 @@ flowchart TD
   host -->|"no"| x1["refused"]
   host --> path{"path"}
   path -->|"GET /healthz"| hz["ok"]
+  path -->|"/approvals"| pg["the approval page,<br/>its own checks"]
   path -->|"anything but /mcp"| nf["404"]
   path --> origin{"Origin absent<br/>or allowed?"}
   origin -->|"no"| x1
@@ -243,9 +250,10 @@ flowchart TD
   call. Any other tool answers exactly as one that does not exist
   ([0009](decisions/0009-keys-as-hashes-and-tools-that-do-not-exist.md)).
 - **Limits** count a call when it reaches the upstream, whatever it answers. Minutes and hours
-  are rolling windows; days and months are calendar periods in UTC. A write the limits would
-  refuse is refused before the person is asked
-  ([0010](decisions/0010-limits-count-what-reaches-the-upstream.md)).
+  are rolling windows; days and months are calendar periods in UTC, or in the IANA zone a rule
+  names. A write the limits would refuse is refused before the person is asked
+  ([0010](decisions/0010-limits-count-what-reaches-the-upstream.md),
+  [0014](decisions/0014-a-zone-per-limit-rule.md)).
 - **Cache** is off unless a rule names the tool, because Brave's and Google's terms restrict
   caching. Errors and writes are never cached
   ([0011](decisions/0011-cache-only-where-allowed-and-a-digest-of-the-arguments.md)).
@@ -253,8 +261,53 @@ flowchart TD
   write limit are counted per user per day. From code, `runId` decides; the default is the
   session.
 - **The call log** keeps time, user, tool, kind, outcome (`ok`, `error`, `cached`, `limited`,
-  `denied`), upstream time and a hash of the arguments. On start, the gateway reads this month's
-  lines back into the limits, so a restart hands out no fresh day or month.
+  `denied`), upstream time and a hash of the arguments. On start, the gateway offers its lines
+  back to the limits, and each rule keeps what falls in its current day and month, so a restart
+  hands out no fresh day or month.
+
+## The approval page
+
+Over HTTP, a write whose client cannot show a form, or whose user may not answer it, waits for a
+person on the gateway's own page
+([0013](decisions/0013-an-approval-page-behind-the-gateways-keys.md)). Here `agent` has
+`"approvers": ["ana"]`:
+
+```mermaid
+sequenceDiagram
+  participant A as agent's client
+  participant P as writegate-mcp
+  participant G as Guard
+  participant B as ana's browser
+  participant U as Upstream server
+
+  A->>P: tools/call notes__add_note, agent's key
+  P->>G: guard.call
+  G-->>P: pending, proposal p1
+  P->>G: canApprove(agent, p1)?
+  G-->>P: no: ana answers agent's writes
+  P-->>A: waiting for approval on /approvals, nothing ran
+  B->>P: POST /approvals/sign-in, ana's key, the form's token
+  P-->>B: session cookie, HttpOnly, SameSite=Strict
+  B->>P: GET /approvals
+  P->>G: canApprove(ana, p1)?
+  P-->>B: p1, with its arguments and digest
+  B->>P: POST approve p1, digest, the session's token
+  P->>G: guard.approve p1, actor ana
+  G->>U: tools/call, _meta writegate/idempotencyKey
+  A->>P: tools/call notes__add_note again
+  P-->>A: the upstream's result
+```
+
+- **Sign-in.** The key is hashed and checked as a bearer key is, then dropped. The session cookie
+  is `HttpOnly`, `SameSite=Strict`, limited to `/approvals`, and `Secure` unless the page is
+  reached on a localhost name; a session lasts 8 hours.
+- **Who sees what.** The page lists the proposals its user may answer, by the guard's
+  `canApprove`, the same rule `approve` checks. `users.<name>.approvers` sets that rule in
+  `writegate-mcp`; by default each user answers their own writes.
+- **Forms.** A post must come from the page's own origin (`Origin`, `Sec-Fetch-Site`) and carry
+  the session's token; the sign-in form carries a token the page set as a cookie. An approval
+  names the digest the page showed. A failed write has a retry button, with the same
+  idempotency key.
 
 ## Endpoints and commands
 
@@ -262,7 +315,10 @@ flowchart TD
 |---|---|
 | `POST /mcp` | The MCP endpoint over Streamable HTTP; needs `Authorization: Bearer wg_...` |
 | `GET /healthz` | `ok`, without a key |
-| Approval page | `http://127.0.0.1:4319/?token=...`, printed on stderr; stdio only |
+| `GET /approvals` | The gateway's approval page: the sign-in form, or the writes the signed-in person may answer |
+| `POST /approvals/sign-in`, `/approvals/sign-out` | Trade a key for a session cookie, and end it |
+| `POST /approvals/proposals/<id>/approve \| reject \| retry` | Answer a write; `approve` needs the digest |
+| Local approval page | `http://127.0.0.1:4319/?token=...`, printed on stderr; stdio only |
 | `writegate-mcp [--config path]` | Serve: stdio, or HTTP when the configuration has `http` |
 | `writegate-mcp key <name>` | A new key on stdout, the configuration entry on stderr |
 | `writegate-mcp usage [--since date \| --month]` | Calls, errors, cache hits, refusals, latency and cost per user and tool |
@@ -271,6 +327,6 @@ flowchart TD
 
 Wherever Node 22 runs. The proxy on stdio is started by the MCP client, one per client. The
 gateway is one long-running process; to serve a team it goes behind TLS with its public name in
-`allowedHosts`. Limits and the cache live in that one process
-([roadmap](roadmap.md)). Proposals live in the store, so with the Postgres store an app may run
+`allowedHosts`, and `http.publicUrl` names the address the waiting message gives. Limits, the
+cache and the approval page's sessions live in that one process ([roadmap](roadmap.md)). Proposals live in the store, so with the Postgres store an app may run
 several processes.

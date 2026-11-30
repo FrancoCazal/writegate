@@ -163,7 +163,27 @@ Usage, from the call log:
 node dist/mcp/cli.js usage --config examples/gateway/writegate.config.json --month
 ```
 
-To serve a team, put the gateway behind TLS and list its public name in `http.allowedHosts`.
+Writes wait on the approval page, at `/approvals` on the gateway's address, printed on start:
+
+```
+[writegate] approval page: http://127.0.0.1:4330/approvals
+```
+
+Each person signs in there with the same key their client sends, and sees the writes they may
+answer. To have an agent's writes approved by a person, name the person in the agent's entry:
+
+```json
+"nightly": { "keyHash": "sha256:41b0...", "tools": ["notes__*"], "approvers": ["ana"] }
+```
+
+A limit counts days and months in UTC unless the rule names a zone, as in
+`{ "tools": "maps__*", "perDay": 300, "timeZone": "America/Los_Angeles" }`. Check which zone
+the provider counts its quota in before setting one.
+
+To serve a team, put the gateway behind TLS, list its public name in `http.allowedHosts`, and set
+`http.publicUrl` to its public address, such as `https://gateway.example.com`, so the waiting
+message and the start-up log name the page there. The approval page's cookie is `Secure`, so a
+browser keeps it only over HTTPS, or on a localhost name.
 
 ## 7. The benchmarks
 
@@ -202,13 +222,19 @@ points it at another endpoint, and `WRITEGATE_TASKS` picks tasks.
 | `Invalid configuration:` and a list | A key the configuration does not know, or a wrong value | Fix each line listed |
 | `The environment variable X is not set.` | A `${X}` in `env` or `headers` | Set it in the proxy's environment |
 | An upstream does not connect | A relative path, resolved from a working directory the client chose | Absolute paths, or `cwd` on the upstream |
-| The model keeps saying it waits for approval, and no form appears | The client has no form elicitation | Approve on the page printed on stderr; over HTTP, use a client on the 2026-07-28 protocol |
+| The model keeps saying it waits for approval, and no form appears | The client has no form elicitation, or its user may not answer the write | Approve on the page printed on stderr; over HTTP, on `/approvals`, signed in as one of the user's `approvers` |
+| The approval page asks for the key again after signing in | The page was reached over plain HTTP on a name other than localhost, and the browser dropped the `Secure` cookie | Serve the gateway behind TLS, or reach it on `localhost` |
+| `Forms are accepted only from this page.` | The post came from another origin, or a reverse proxy changed the `Host` header | Have the proxy pass `Host` through |
+| `This form is not from your session. Reload the page.` | The page was open across a sign-out, or in another session | Reload it |
+| `This user may not answer this proposal.` | The signed-in person is not among the writer's `approvers` | Sign in as one of them, or add the person to `approvers` |
+| `Invalid configuration:` and `timeZone` | Not an IANA zone the runtime knows | A name such as `America/Los_Angeles`, not an offset or an abbreviation |
 | `port 4319 is taken; using a free one` | Another proxy holds the page's port | Use the address printed next |
 | `The approval does not match this call. Nothing was run.` | The answer came back with other arguments, another tool or another user | Make the call again and approve the new prompt |
 | `Refused (stale)` | The tool's snapshot changed while the prompt waited | Make the call again: it is a new proposal on the new state |
 | `Refused (expired)` | Answered after `approvalTtlMinutes` (15) | Make the call again |
 | `Refused (write_limit)` | The run has 20 live writes | Raise `maxWritesPerSession`, or start a new run; over HTTP, a run is the user's UTC day |
 | `Rate limit: ... The next call fits in 23 s.` | A rule in `limits` | Wait, or change the rule |
+| A daily limit opens hours before or after the provider's day | The rule counts in UTC, the provider in its own zone | Set the rule's `timeZone` to the provider's |
 | `warning: without a callLog, daily and monthly limits start from zero on every restart` | No `callLog` | Add `"callLog": { "file": "writegate-calls.jsonl" }` |
 | `warning: listening on ..., but only localhost names pass the Host check` | `http.host` is not loopback | List the gateway's names in `http.allowedHosts` |
 | 401 from the gateway | No key, or one whose hash is not in `users` | Send `Authorization: Bearer wg_...`; check the entry `key` printed |

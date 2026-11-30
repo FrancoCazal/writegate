@@ -10,12 +10,12 @@ TypeScript, Node 22 or later. Zod is the only dependency of the core. The
 [gateway](#mcp-gateway) the MCP TypeScript SDK, and the [Postgres store](#postgres-store) a
 Postgres client.
 
-> **Status: 0.4, not on npm.** The core, an adapter for the Vercel AI SDK, an MCP proxy that
-> also serves over HTTP as a gateway with keys, limits, a cache and a call log, a Postgres store
-> and two benchmarks are here. With real models (Qwen 3.8 27B on Cerebras, Mistral Large 4 on
-> NVIDIA), writegate passed every run that finished, 135 of 135, against 80 of 135 for the AI
-> SDK's own approval ([results](BENCHMARK.md#what-the-runs-say)). The gateway has not run in
-> front of the real Brave, Google Maps and Open-Meteo APIs yet: see
+> **Status: 0.5, not on npm.** The core, an adapter for the Vercel AI SDK, an MCP proxy that
+> also serves over HTTP as a gateway with keys, limits, a cache, a call log and an approval page
+> for several people, a Postgres store and two benchmarks are here. With real models (Qwen 3.8
+> 27B on Cerebras, Mistral Large 4 on NVIDIA), writegate passed every run that finished, 135 of
+> 135, against 80 of 135 for the AI SDK's own approval ([results](BENCHMARK.md#what-the-runs-say)).
+> The gateway has not run in front of the real Brave, Google Maps and Open-Meteo APIs yet: see
 > [What is missing](#what-is-missing).
 
 ## The problem
@@ -185,9 +185,12 @@ approves it with `guard.approve`, as in [the example](#example).
 
 Two things to know. The binding between a tool call and its proposal is in the guard's store, so
 an app with more than one process needs a shared store, such as the
-[Postgres store](#postgres-store). And the SDK does not tell tools when the person declines: the
-proposal stays pending until it expires, and the model making the same call again in the run is
-asked about again.
+[Postgres store](#postgres-store). And the SDK does not tell tools when the person declines: with
+`ai` 7.0.183 it answers the declined call itself, and neither `execute` nor the tool's approval
+function runs, so the proposal stays pending until it expires, and the model making the same call
+again in the run is asked about again. A test pins this, and the
+[roadmap](docs/roadmap.md#waiting-on-the-ai-sdk) says why the adapter does not read the decline
+from the message history instead.
 
 ## MCP proxy
 
@@ -231,7 +234,7 @@ would:
 | `trustReadOnlyHints` | Treat tools the server annotates `readOnlyHint: true` as reads. Off by default: the annotation is the server's claim, and a tool is a write unless said otherwise. |
 | `actor` | The user the proxy acts for. Default: the operating system user. |
 | `approval` | `elicit` (default) asks through the client when it can show a form. `external` always waits for the approval page. |
-| `approvalPage` | `{ "port": 4319 }` (default) or `false`. |
+| `approvalPage` | `{ "port": 4319 }` (default) or `false`. Over HTTP the page is `/approvals` on the gateway, and `port` is not used. |
 | `approvalTtlMinutes`, `maxWritesPerSession` | 15 and 20 by default. |
 
 **Running it.** Build, then point the client at the proxy. For Claude Desktop, in
@@ -256,7 +259,8 @@ with an approve and a reject button. Its address, with an access token, is print
 Once approved, the model calling the same tool with the same arguments gets the result.
 
 A write the upstream answers with `isError` is recorded as failed. Calling it again asks again,
-and the retry carries the first attempt's idempotency key in `_meta["writegate/idempotencyKey"]`.
+or the page's retry button runs it again, and the retry carries the first attempt's idempotency
+key in `_meta["writegate/idempotencyKey"]`.
 MCP has no standard idempotency key, so only an upstream that reads that field avoids a double
 write after a timeout.
 
@@ -300,7 +304,8 @@ an agent ────┘               │               └─▶ Open-Meteo   
                              ├─ who: the key names the user, the user's tool list
                              ├─ limits: per user and for everyone, per minute to per month
                              ├─ cache: only where the provider's terms allow it
-                             └─ call log: one JSON line per call, for usage and for restarts
+                             ├─ call log: one JSON line per call, for usage and for restarts
+                             └─ /approvals: a page where people sign in with their key
 ```
 
 **Keys.** `writegate-mcp key <name>` prints a new key once, on stdout, and the entry for the
@@ -327,7 +332,7 @@ wg_3n0...                          # give this to ana; it is not stored anywhere
   "http": { "port": 4330 },
   "users": {
     "ana": { "keyHash": "sha256:9f2c..." },
-    "agent": { "keyHash": "sha256:41b0...", "tools": ["weather__*"] }
+    "agent": { "keyHash": "sha256:41b0...", "tools": ["weather__*"], "approvers": ["ana"] }
   },
   "limits": [
     { "tools": "maps__*", "scope": "all", "perMonth": 5000 },
@@ -342,9 +347,10 @@ wg_3n0...                          # give this to ana; it is not stored anywhere
 | Key | Meaning |
 |---|---|
 | `upstreams.<name>.url`, `headers` | An upstream reached over Streamable HTTP, such as Google's Maps server, instead of a `command` to start. `${NAME}` works in headers. |
-| `http` | Serve over HTTP: `host` (`127.0.0.1`), `port` (4330), `path` (`/mcp`). `allowedHosts` and `allowedOrigins` are below. |
+| `http` | Serve over HTTP: `host` (`127.0.0.1`), `port` (4330), `path` (`/mcp`). `allowedHosts` and `allowedOrigins` are below. `publicUrl` is the gateway's address behind TLS, used to name the approval page. |
 | `users.<name>` | `keyHash` from `writegate-mcp key`, and `tools`, the patterns the user may list and call (all by default). |
-| `limits` | Rules of `tools` (a pattern), `scope` (`user` or `all`) and any of `perMinute`, `perHour`, `perDay`, `perMonth`. |
+| `users.<name>.approvers` | Who may approve the user's writes, by user name. Default: the user. |
+| `limits` | Rules of `tools` (a pattern), `scope` (`user` or `all`) and any of `perMinute`, `perHour`, `perDay`, `perMonth`. `timeZone` names the IANA zone days and months are counted in, UTC by default. |
 | `cache` | Rules of `tools`, `ttlSeconds` and `scope` (`shared` or `user`). A tool no rule names is never cached. |
 | `callLog` | `{ "file": ..., "args": "digest" }`. `args` is `digest` (a hash), `full` or `none`. Off by default. |
 | `prices` | USD per upstream call, by pattern, for the usage report. |
@@ -357,7 +363,10 @@ The call is logged as `denied`.
 
 **Limits.** A call counts when it reaches the upstream, whatever the upstream answers, because a
 provider bills failed requests too. A cached answer counts nothing. Minutes and hours are rolling
-windows; days and months are calendar periods in UTC, the way providers count quotas. A rule with
+windows; days and months are calendar periods, the way providers count quotas, in UTC or in the
+zone the rule names. Google, for example, refreshes the daily quotas of APIs such as
+[Geocoding](https://developers.google.com/maps/documentation/geocoding/usage-and-billing) at
+midnight Pacific time, which a rule with `"timeZone": "America/Los_Angeles"` follows. A rule with
 `"scope": "all"` counts everyone together: that is how a free monthly quota the gateway pays for
 once is kept. A refused call reaches nothing and tells the model when the next one fits:
 
@@ -366,8 +375,8 @@ Rate limit: brave__* allows 10 calls per minute for ana. Nothing was called. The
 ```
 
 A write the limits would refuse is not put to the person, who would otherwise approve something
-that cannot run. On start, the gateway reads this month's call log back and counts it again, so a
-restart does not hand out a fresh day or month.
+that cannot run. On start, the gateway reads the call log back and each rule counts again what
+falls in its current day and month, so a restart does not hand out a fresh one.
 
 **Cache.** Off unless a rule names the tool, on purpose: Brave's
 [terms](https://api-dashboard.search.brave.com/terms-of-service) forbid storing or caching search
@@ -399,8 +408,28 @@ a key the browser happens to hold. Keys are compared by their hash. The gateway 
 `allowedHosts`.
 
 **Writes over HTTP.** A write is approved in the client, through form elicitation on the
-2026-07-28 protocol, where a request can come back with a question. A client on the 2025
-protocol gets "waiting for approval" and nothing runs; over HTTP there is no approval page yet.
+2026-07-28 protocol, where a request can come back with a question, or on the approval page. A
+client on the 2025 protocol gets "waiting for approval", with the page's address, and the model
+calling the same tool again once a person has approved gets the result.
+
+**The approval page.** The gateway serves `/approvals` on its own address. A person signs in with
+the key their client sends, and sees the writes they may answer: approve and reject for a waiting
+one, retry for one that failed, with the same idempotency key. By default each user answers their
+own writes; `approvers` gives them to others, so an agent's writes wait for a person and the
+agent's client is never asked:
+
+```json
+"users": {
+  "ana": { "keyHash": "sha256:9f2c..." },
+  "nightly": { "keyHash": "sha256:41b0...", "tools": ["notes__*"], "approvers": ["ana"] }
+}
+```
+
+The key is not kept: signing in trades it for a session cookie, `HttpOnly`, `SameSite=Strict`,
+limited to `/approvals`, and `Secure` unless the page is reached on a localhost name. Every form
+carries a token of the session and must come from the page's own origin, and an approval must
+name the digest the page showed. Behind TLS, set `http.publicUrl` so the waiting message names the
+public address ([0013](docs/decisions/0013-an-approval-page-behind-the-gateways-keys.md)).
 
 **Connecting a client.** Claude Code:
 
@@ -442,17 +471,24 @@ The hashes in the example belong to keys nobody has: replace them with your own.
 quotas are the providers' as of November 2026; check them before relying on the numbers.
 
 From code, `serveHttp` serves any proxy, and the pieces work alone: `RateLimiter`,
-`ReadCache`, `CallLog`, `keyVerifier` and `summarizeUsage`, all from `writegate/mcp`.
+`ReadCache`, `CallLog`, `keyVerifier`, `createApprovalHandler` and `summarizeUsage`, all from
+`writegate/mcp`.
 
 ```ts
-import { actorFromKey, createMcpProxy, keyVerifier, RateLimiter, serveHttp } from "writegate/mcp";
+import {
+  actorFromKey, createApprovalHandler, createMcpProxy, keyVerifier, RateLimiter, serveHttp,
+} from "writegate/mcp";
 
+const verifier = keyVerifier(users);
 const proxy = await createMcpProxy({
   actor: actorFromKey,
   upstreams,
   limits: new RateLimiter([{ tools: "maps__*", scope: "all", perMonth: 5000 }]),
+  approvalUrl: "http://127.0.0.1:4330/approvals",
+  onProposal: (proposal) => approvals.track(proposal),
 });
-const gateway = await serveHttp({ proxy, verifier: keyVerifier(users), port: 4330 });
+const approvals = createApprovalHandler({ guard: proxy.guard, verifier });
+const gateway = await serveHttp({ proxy, verifier, approvals, port: 4330 });
 ```
 
 ## Postgres store
@@ -505,13 +541,14 @@ two of them fail.
   API: on stdio the tests run the 2025 protocol, over HTTP the 2026-07-28 one.
 - In the gateway: the real APIs. Brave, Google Maps and Open-Meteo were out of this sandbox's
   network, so the tests run the gateway against stand-ins, and the example has not answered a
-  real question yet. Keys only, no OAuth. Limits and cache live in one process, so two gateways
-  behind a load balancer count apart. Over HTTP, a write needs a client on the 2026-07-28
-  protocol: there is no approval page for several users.
-- In the AI SDK adapter: a write the person declines is not marked rejected (see
-  [above](#vercel-ai-sdk)), and a failed write is retried with `guard.retry`, not through the
-  SDK's flow. The SDK parses the model's input before writegate does, so a schema with
-  transforms applies them twice: keep them idempotent.
+  real question yet; which zone each provider counts its days in is still to check. Keys only,
+  no OAuth. Limits, cache and the approval page's sessions live in one process, so two gateways
+  behind a load balancer count apart. The approval page has been driven by the tests, with
+  Node's `fetch` as the browser, not yet by people in a browser behind TLS.
+- In the AI SDK adapter: a write the person declines is not marked rejected, because the SDK
+  does not tell the tool (see [above](#vercel-ai-sdk)), and a failed write is retried with
+  `guard.retry`, not through the SDK's flow. The SDK parses the model's input before writegate
+  does, so a schema with transforms applies them twice: keep them idempotent.
 - A release on npm.
 
 ## Installing
@@ -542,8 +579,8 @@ as CI does.
   contract, the AI SDK and MCP approval flows, and the gateway's checks, with diagrams.
 - [Setup](docs/setup.md): from installing to a first approved write, the proxy in Claude Desktop,
   the gateway, both benchmarks, and what to do when something goes wrong.
-- [Decisions](docs/decisions/README.md): twelve notes, from why an approval names a proposal
-  instead of arguments to why the cache is off by default.
+- [Decisions](docs/decisions/README.md): fourteen notes, from why an approval names a proposal
+  instead of arguments to the zone a limit counts days in.
 - [Roadmap](docs/roadmap.md) and [the benchmark](BENCHMARK.md).
 
 ## License
