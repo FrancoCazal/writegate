@@ -39,5 +39,7 @@ requests and catches the first; nothing catches the second.
 - The binding lives in the store, so a new `aiSdkTools` per request works; more than one
   process needs a shared store.
 - The SDK does not tell tools when the person declines: the proposal stays pending until it
-  expires.
+  expires. Checked again with `ai` 7.0.183: the SDK answers a declined call with
+  `execution-denied` and calls neither `execute` nor the tool's approval function; a test pins
+  it ([roadmap](../roadmap.md)).
 - The SDK parses the input before writegate does, so schema transforms apply twice.

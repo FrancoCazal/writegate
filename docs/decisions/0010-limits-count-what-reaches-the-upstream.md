@@ -1,8 +1,9 @@
 # 0010. Limits count what reaches the upstream
 
 > **TL;DR:** A call counts toward a limit when it reaches the upstream, whatever the upstream
-> answers. Minutes and hours are rolling windows; days and months are calendar periods in UTC.
-> A restart reads the month back from the call log.
+> answers. Minutes and hours are rolling windows; days and months are calendar periods in UTC,
+> or since 0.5 in a rule's own zone ([0014](0014-a-zone-per-limit-rule.md)). A restart reads
+> the month back from the call log.
 
 Accepted · November 2026
 
@@ -22,15 +23,16 @@ counted only successes, or reset on restart, would overspend a free tier without
 - A write the limits would refuse is refused before the person is asked; it is counted only
   when it runs.
 - On start, `writegate-mcp` reads this month's call log and counts the lines that reached the
-  upstream (`ok` and `error`). Without a call log it warns that daily and monthly limits start
-  from zero.
+  upstream (`ok` and `error`); since 0.5 it reads every line, and each rule keeps what falls in
+  its own day and month ([0014](0014-a-zone-per-limit-rule.md)). Without a call log it warns
+  that daily and monthly limits start from zero.
 
 ## Alternatives considered
 
 - **Count only successes.** Undercounts what the provider bills.
 - **Each provider's own zone,** as switchboard tracks for model providers. Here every period is
-  UTC, which can be hours off for a provider that counts in its own zone; a zone per rule is on
-  the [roadmap](../roadmap.md).
+  UTC, which can be hours off for a provider that counts in its own zone; 0.5 adds a zone per
+  rule ([0014](0014-a-zone-per-limit-rule.md)).
 - **A database for the counts.** The call log already has every line needed.
 
 ## Consequences

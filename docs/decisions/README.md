@@ -17,3 +17,5 @@ costs. Each starts with a one-line summary.
 | [0010](0010-limits-count-what-reaches-the-upstream.md) | Limits count what reaches the upstream |
 | [0011](0011-cache-only-where-allowed-and-a-digest-of-the-arguments.md) | Cache only where allowed, and log a digest of the arguments |
 | [0012](0012-a-small-core-and-optional-adapters.md) | A small core and optional adapters |
+| [0013](0013-an-approval-page-behind-the-gateways-keys.md) | An approval page behind the gateway's keys |
+| [0014](0014-a-zone-per-limit-rule.md) | A zone per limit rule |

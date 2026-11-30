@@ -38,6 +38,6 @@ protocol a request can come back with a question instead of an answer.
 
 - The tests run the approval on stdio with the 2025 protocol and over HTTP with the
   2026-07-28 one.
-- Over HTTP there is no page yet: a client without form elicitation gets "waiting" and nothing
-  runs ([roadmap](../roadmap.md)).
+- Over HTTP, the gateway serves its own page since 0.5, behind the same keys
+  ([0013](0013-an-approval-page-behind-the-gateways-keys.md)).
 - A restart changes the signing key, so a question asked before it cannot be answered after.
