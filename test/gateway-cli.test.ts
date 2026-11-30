@@ -93,7 +93,7 @@ describe("writegate-mcp as a gateway", () => {
 
     // A restart rebuilds the counts from the call log: the hour is still spent.
     const second = await start(config);
-    expect(second.stderr()).toContain("counted 1 calls from this month's call log");
+    expect(second.stderr()).toContain("counted 1 calls from the call log toward the limits");
     const again = await connect(second.url, key);
     expect(textOf(await again.callTool({ name: "notes__list_notes", arguments: {} }))).toMatch(/^Rate limit/);
     await again.close();

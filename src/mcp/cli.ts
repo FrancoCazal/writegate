@@ -81,7 +81,7 @@ async function policies(config: Config) {
     for (const record of await readCallLog(callLog.path)) {
       if (reachedUpstream(record) && limits.record(record.user, record.tool, new Date(record.at), now)) seeded += 1;
     }
-    if (seeded > 0) log(`counted ${seeded} calls from this month's call log`);
+    if (seeded > 0) log(`counted ${seeded} calls from the call log toward the limits`);
   } else if (config.limits.some((rule) => rule.perDay !== undefined || rule.perMonth !== undefined)) {
     log("warning: without a callLog, daily and monthly limits start from zero on every restart");
   }
