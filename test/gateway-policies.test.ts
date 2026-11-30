@@ -103,6 +103,55 @@ describe("rate limits", () => {
     expect(limits.take("ana", "t", at("2026-12-01T00:00:00Z")).ok).toBe(true);
   });
 
+  it("count days and months in the rule's zone, for a provider that counts in its own", () => {
+    const pacific = new RateLimiter([{ tools: "maps__*", perDay: 1, timeZone: "America/Los_Angeles" }]);
+    // 23:30 on the 27th in Los Angeles, already the 28th in UTC.
+    expect(pacific.take("ana", "maps__a", at("2026-11-28T07:30:00Z")).ok).toBe(true);
+    const refused = pacific.take("ana", "maps__a", at("2026-11-28T07:45:00Z"));
+    // The day ends at midnight in Los Angeles: 08:00 UTC in November.
+    expect(refused).toMatchObject({ ok: false, window: "day", retryAfterMs: 15 * 60_000 });
+    if (!refused.ok) {
+      expect(describeRefusal(refused, "ana")).toBe(
+        "Rate limit: maps__* allows 1 calls per day (America/Los_Angeles) for ana. Nothing was called. The next call fits in 15 min.",
+      );
+    }
+    expect(pacific.take("ana", "maps__a", at("2026-11-28T08:00:00Z")).ok).toBe(true);
+
+    const tokyo = new RateLimiter([{ tools: "*", perMonth: 1, timeZone: "Asia/Tokyo" }]);
+    // 01:00 on December 1 in Tokyo, still November in UTC.
+    expect(tokyo.take("ana", "t", at("2026-11-30T16:00:00Z")).ok).toBe(true);
+    expect(tokyo.take("ana", "t", at("2026-12-01T10:00:00Z"))).toMatchObject({
+      ok: false,
+      window: "month",
+      // January 1 in Tokyo starts at 15:00 UTC on December 31.
+      retryAfterMs: Date.parse("2026-12-31T15:00:00Z") - Date.parse("2026-12-01T10:00:00Z"),
+    });
+  });
+
+  it("end a zone's day when its clock says so, on a day with a clock change", () => {
+    // Los Angeles moved its clocks forward on 2026-03-08: that day had 23 hours.
+    const pacific = new RateLimiter([{ tools: "*", perDay: 1, timeZone: "America/Los_Angeles" }]);
+    expect(pacific.take("ana", "t", at("2026-03-08T20:00:00Z")).ok).toBe(true);
+    expect(pacific.take("ana", "t", at("2026-03-09T06:30:00Z"))).toMatchObject({ ok: false, retryAfterMs: 30 * 60_000 });
+    expect(pacific.take("ana", "t", at("2026-03-09T07:00:00Z")).ok).toBe(true);
+
+    // Asunción moved its clocks from 00:00 to 01:00 on 2023-10-01: that day began at 01:00.
+    const asuncion = new RateLimiter([{ tools: "*", perDay: 1, timeZone: "America/Asuncion" }]);
+    expect(asuncion.take("ana", "t", at("2023-09-30T20:00:00Z")).ok).toBe(true);
+    expect(asuncion.take("ana", "t", at("2023-10-01T03:00:00Z"))).toMatchObject({ ok: false, retryAfterMs: 60 * 60_000 });
+    expect(asuncion.take("ana", "t", at("2023-10-01T04:00:00Z")).ok).toBe(true);
+  });
+
+  it("rebuild a zone's month from the call log, past the UTC month's start", () => {
+    const now = at("2026-12-01T10:00:00Z");
+    const tokyo = new RateLimiter([{ tools: "*", perMonth: 2, timeZone: "Asia/Tokyo" }]);
+    // December 1 in Tokyo began at 15:00 UTC on November 30.
+    expect(tokyo.record("ana", "t", at("2026-11-30T14:00:00Z"), now)).toBe(false);
+    expect(tokyo.record("ana", "t", at("2026-11-30T16:00:00Z"), now)).toBe(true);
+    expect(tokyo.take("ana", "t", now).ok).toBe(true);
+    expect(tokyo.take("ana", "t", now)).toMatchObject({ ok: false, window: "month" });
+  });
+
   it("refuse on one rule without counting on the others", () => {
     const limits = new RateLimiter([
       { tools: "*", perMinute: 10 },
@@ -139,9 +188,12 @@ describe("rate limits", () => {
     expect(limits.take("ana", "brave__a", now)).toMatchObject({ ok: false, window: "month" });
   });
 
-  it("reject a rule with no window, or a cap that is not a count", () => {
+  it("reject a rule with no window, a cap that is not a count, or an unknown zone", () => {
     expect(() => new RateLimiter([{ tools: "*" }])).toThrow(/sets no window/);
     expect(() => new RateLimiter([{ tools: "*", perDay: 1.5 }])).toThrow(/whole number/);
+    expect(() => new RateLimiter([{ tools: "*", perDay: 1, timeZone: "Mars/Olympus_Mons" }])).toThrow(
+      /time zone this runtime does not know: "Mars\/Olympus_Mons"/,
+    );
   });
 });
 
@@ -297,5 +349,16 @@ describe("the gateway configuration", () => {
       /writegate-mcp key/,
     );
     expect(() => parseConfig({ upstreams: { a: { command: "x" } }, limits: [{ tools: "*" }] })).toThrow(/perMinute/);
+    expect(() =>
+      parseConfig({ upstreams: { a: { command: "x" } }, limits: [{ tools: "*", perDay: 1, timeZone: "Pacific" }] }),
+    ).toThrow(/limits\.0\.timeZone: an IANA time zone/);
+  });
+
+  it("takes a zone per limit rule", () => {
+    const config = parseConfig({
+      upstreams: { a: { command: "x" } },
+      limits: [{ tools: "a__*", perDay: 100, timeZone: "America/Los_Angeles" }],
+    });
+    expect(config.limits).toEqual([{ tools: "a__*", scope: "user", perDay: 100, timeZone: "America/Los_Angeles" }]);
   });
 });

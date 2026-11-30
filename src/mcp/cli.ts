@@ -74,12 +74,11 @@ async function policies(config: Config) {
   const limits = config.limits.length > 0 ? new RateLimiter(config.limits) : undefined;
   if (limits && callLog) {
     const now = new Date();
-    const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
     let seeded = 0;
+    // Each rule keeps what falls in its own current day and month, in its own
+    // zone; the rest of the log counts for nothing.
     for (const record of await readCallLog(callLog.path)) {
-      if (!reachedUpstream(record) || Date.parse(record.at) < monthStart) continue;
-      limits.record(record.user, record.tool, new Date(record.at), now);
-      seeded += 1;
+      if (reachedUpstream(record) && limits.record(record.user, record.tool, new Date(record.at), now)) seeded += 1;
     }
     if (seeded > 0) log(`counted ${seeded} calls from this month's call log`);
   } else if (config.limits.some((rule) => rule.perDay !== undefined || rule.perMonth !== undefined)) {

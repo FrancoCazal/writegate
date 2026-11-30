@@ -17,10 +17,13 @@ export interface LimitRule {
   scope?: "user" | "all";
   perMinute?: number | undefined;
   perHour?: number | undefined;
-  /** Per calendar day, UTC. */
+  /** Per calendar day, in `timeZone`. */
   perDay?: number | undefined;
-  /** Per calendar month, UTC: the way providers count a monthly quota. */
+  /** Per calendar month, in `timeZone`: the way providers count a monthly quota. */
   perMonth?: number | undefined;
+  /** The IANA zone days and months are counted in, for a provider that counts
+   *  them in its own: `America/Los_Angeles`. Default: `UTC`. */
+  timeZone?: string | undefined;
 }
 
 export type LimitDecision =
@@ -36,17 +39,55 @@ export type LimitDecision =
 
 const ROLLING: Record<"minute" | "hour", number> = { minute: 60_000, hour: 3_600_000 };
 
-/** The calendar period a date falls in: `2026-11-27`, `2026-11`. */
-function period(window: "day" | "month", at: Date): string {
-  const iso = at.toISOString();
-  return window === "day" ? iso.slice(0, 10) : iso.slice(0, 7);
-}
+/** No zone is further than this from UTC. */
+const MAX_OFFSET_MS = 15 * 3_600_000;
 
-/** When the period after `at`'s begins. */
-function nextPeriodStart(window: "day" | "month", at: Date): number {
-  return window === "day"
-    ? Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1)
-    : Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1);
+/** Calendar dates in one time zone. */
+class Calendar {
+  private readonly format: Intl.DateTimeFormat | undefined;
+
+  /** Throws a `RangeError` for a zone the runtime does not know. */
+  constructor(readonly zone: string) {
+    this.format =
+      zone === "UTC"
+        ? undefined
+        : new Intl.DateTimeFormat("en-US", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
+  }
+
+  /** The date at an instant, in this zone: `2026-11-27`. */
+  date(at: number): string {
+    if (!this.format) return new Date(at).toISOString().slice(0, 10);
+    const parts = this.format.formatToParts(at);
+    const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? "";
+    return `${part("year")}-${part("month")}-${part("day")}`;
+  }
+
+  /** The calendar period an instant falls in: `2026-11-27`, `2026-11`. */
+  period(window: "day" | "month", at: number): string {
+    const date = this.date(at);
+    return window === "day" ? date : date.slice(0, 7);
+  }
+
+  /** When the period after `at`'s begins. */
+  nextPeriodStart(window: "day" | "month", at: number): number {
+    const [year = 0, month = 1, day = 1] = this.date(at).split("-").map(Number);
+    const midnight =
+      window === "day" ? Date.UTC(year, month - 1, day + 1) : Date.UTC(year, month, 1);
+    const target = new Date(midnight).toISOString().slice(0, 10);
+    // The first instant whose local date is the target. Searched rather than
+    // computed from an offset, because a zone that moves its clocks at
+    // midnight starts that day at 01:00. Fifteen hours before the target's
+    // UTC midnight every zone is on an earlier day, and fifteen hours after
+    // it every zone has reached the target, so the answer lies between.
+    let before = midnight - MAX_OFFSET_MS;
+    let after = midnight + MAX_OFFSET_MS;
+    while (after - before > 1) {
+      const middle = Math.floor((before + after) / 2);
+      if (this.date(middle) >= target) after = middle;
+      else before = middle;
+    }
+    return after;
+  }
 }
 
 interface Counter {
@@ -60,6 +101,7 @@ interface CompiledRule {
   rule: LimitRule;
   matches: (tool: string) => boolean;
   caps: [Window, number][];
+  calendar: Calendar;
 }
 
 function caps(rule: LimitRule): [Window, number][] {
@@ -85,7 +127,7 @@ export class RateLimiter {
           throw new Error(`The ${window} limit on "${rule.tools}" must be a whole number, 0 or more.`);
         }
       }
-      return { rule, matches: toolPattern(rule.tools), caps: compiled };
+      return { rule, matches: toolPattern(rule.tools), caps: compiled, calendar: calendarOf(rule) };
     });
   }
 
@@ -97,7 +139,7 @@ export class RateLimiter {
       const refusal = this.refusal(compiled, counter, now);
       if (refusal) return refusal;
     }
-    for (const { counter } of applying) this.count(counter, now);
+    for (const { compiled, counter } of applying) this.count(compiled, counter, now);
     return { ok: true };
   }
 
@@ -111,9 +153,14 @@ export class RateLimiter {
   }
 
   /** Counts a call that already happened, such as one read back from the call
-   *  log at start, so a restart does not hand out a fresh day or month. */
-  record(user: string, tool: string, at: Date, now: Date = new Date()): void {
-    for (const { counter } of this.applying(user, tool)) this.count(counter, at, now);
+   *  log at start, so a restart does not hand out a fresh day or month.
+   *  Whether it still counts toward any window now. */
+  record(user: string, tool: string, at: Date, now: Date = new Date()): boolean {
+    let counted = false;
+    for (const { compiled, counter } of this.applying(user, tool)) {
+      if (this.count(compiled, counter, at, now)) counted = true;
+    }
+    return counted;
   }
 
   private applying(user: string, tool: string) {
@@ -144,40 +191,67 @@ export class RateLimiter {
         }
       } else {
         const slot = counter[window];
-        const used = slot.period === period(window, now) ? slot.count : 0;
+        const used = slot.period === compiled.calendar.period(window, t) ? slot.count : 0;
         if (used >= limit) {
-          return { ok: false, rule: compiled.rule, window, limit, retryAfterMs: nextPeriodStart(window, now) - t };
+          const retryAfterMs = compiled.calendar.nextPeriodStart(window, t) - t;
+          return { ok: false, rule: compiled.rule, window, limit, retryAfterMs };
         }
       }
     }
     return undefined;
   }
 
-  private count(counter: Counter, at: Date, now: Date = at): void {
+  /** Counts a call; whether it still counts toward any window at `now`. */
+  private count(compiled: CompiledRule, counter: Counter, at: Date, now: Date = at): boolean {
     const t = at.getTime();
+    let counted = false;
     // Calls older than an hour leave the rolling windows for good.
     counter.recent = counter.recent.filter((stamp) => stamp > now.getTime() - ROLLING.hour);
     if (t > now.getTime() - ROLLING.hour) {
       counter.recent.push(t);
       counter.recent.sort((a, b) => a - b);
+      counted = true;
     }
     for (const window of ["day", "month"] as const) {
-      const p = period(window, at);
-      if (p !== period(window, now)) continue; // a past day or month counts for nothing now
+      const p = compiled.calendar.period(window, t);
+      // A past day or month counts for nothing now.
+      if (p !== compiled.calendar.period(window, now.getTime())) continue;
       const slot = counter[window];
       if (slot.period !== p) {
         slot.period = p;
         slot.count = 0;
       }
       slot.count += 1;
+      counted = true;
     }
+    return counted;
+  }
+}
+
+function calendarOf(rule: LimitRule): Calendar {
+  const zone = rule.timeZone ?? "UTC";
+  try {
+    return new Calendar(zone);
+  } catch {
+    throw new Error(`The limit on "${rule.tools}" names a time zone this runtime does not know: "${zone}".`);
+  }
+}
+
+/** Whether the runtime knows an IANA time zone, such as `America/Los_Angeles`. */
+export function isTimeZone(zone: string): boolean {
+  try {
+    new Calendar(zone);
+    return true;
+  } catch {
+    return false;
   }
 }
 
 /** "10 calls per minute", for the model and the person reading the refusal. */
 export function describeRefusal(decision: Extract<LimitDecision, { ok: false }>, user: string): string {
   const who = decision.rule.scope === "all" ? "everyone together" : user;
-  const per = { minute: "per minute", hour: "per hour", day: "per day (UTC)", month: "per month (UTC)" }[
+  const zone = decision.rule.timeZone ?? "UTC";
+  const per = { minute: "per minute", hour: "per hour", day: `per day (${zone})`, month: `per month (${zone})` }[
     decision.window
   ];
   const seconds = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));

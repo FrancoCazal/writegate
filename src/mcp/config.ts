@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isTimeZone } from "./limits.js";
 
 const policy = z.enum(["read", "write", "hide"]);
 const NAME = /^[A-Za-z0-9_-]+$/;
@@ -31,10 +32,15 @@ const limit = z
     perHour: z.number().int().min(0).optional(),
     perDay: z.number().int().min(0).optional(),
     perMonth: z.number().int().min(0).optional(),
+    /** The zone days and months are counted in: `America/Los_Angeles`. Default: UTC. */
+    timeZone: z.string().min(1).optional(),
   })
   .superRefine((value, ctx) => {
     if ([value.perMinute, value.perHour, value.perDay, value.perMonth].every((cap) => cap === undefined)) {
       ctx.addIssue({ code: "custom", message: "set perMinute, perHour, perDay or perMonth" });
+    }
+    if (value.timeZone !== undefined && !isTimeZone(value.timeZone)) {
+      ctx.addIssue({ code: "custom", path: ["timeZone"], message: "an IANA time zone, such as America/Los_Angeles" });
     }
   });
 
