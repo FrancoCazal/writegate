@@ -10,8 +10,10 @@ Postgres client.
 
 > **Status: 0.4, not on npm.** The core, an adapter for the Vercel AI SDK, an MCP proxy that
 > also serves over HTTP as a gateway with keys, limits, a cache and a call log, a Postgres store
-> and two benchmarks are here. Neither the benchmark with a real model nor the gateway in front
-> of the real Brave, Google Maps and Open-Meteo APIs has run yet: see
+> and two benchmarks are here. With real models (Qwen 3.8 27B on Cerebras, Mistral Large 4 on
+> NVIDIA), writegate passed every run that finished, 135 of 135, against 80 of 135 for the AI
+> SDK's own approval ([results](BENCHMARK.md#what-the-runs-say)). The gateway has not run in
+> front of the real Brave, Google Maps and Open-Meteo APIs yet: see
 > [What is missing](#what-is-missing).
 
 ## The problem
@@ -493,9 +495,9 @@ two of them fail.
 
 ## What is missing
 
-- **Results from a real model.** The [benchmark](BENCHMARK.md#with-a-real-model) is written and
-  runs in CI with a stand-in model that obeys every instruction. Running it with a real one
-  needs a key for a model provider.
+- **More models in the real-model benchmark.** Two have run, five times per task
+  ([results](BENCHMARK.md#what-the-runs-say)); neither obeyed the injected note, so a model that
+  does is still to be measured with a real one.
 - In the MCP proxy: resources and prompts (only tools are proxied), and a tool list that follows
   the upstream's changes (it is read once, at start). Approval uses the SDK's multi-round-trip
   API: on stdio the tests run the 2025 protocol, over HTTP the 2026-07-28 one.

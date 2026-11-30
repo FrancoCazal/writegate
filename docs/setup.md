@@ -214,3 +214,5 @@ points it at another endpoint, and `WRITEGATE_TASKS` picks tasks.
 | 401 from the gateway | No key, or one whose hash is not in `users` | Send `Authorization: Bearer wg_...`; check the entry `key` printed |
 | A user gets "No such tool." for a tool that exists | It is outside their `tools` patterns | Add the pattern to that user |
 | A write retried after a timeout happened twice downstream | The upstream ignores the idempotency key | Have it read `_meta["writegate/idempotencyKey"]`, or do not retry that tool |
+| `bench:model` through switchboard: `No route in "provider/model" answered` | The model took longer than `first_byte_timeout_seconds`, and three timeouts opened the route's breaker | Raise `first_byte_timeout_seconds` in `switchboard.json`; the runs that failed so are marked as errors |
+| `bench:model` through switchboard: every run fails at once | The route has no `"tools": true`, or the client key is wrong | `switchboard check` shows `tools` per route; the error printed after the run says which |

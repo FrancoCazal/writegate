@@ -3,15 +3,15 @@
 0.4 has the guard, the AI SDK adapter, the MCP proxy, the gateway over HTTP and the Postgres
 store, and the deterministic benchmark passes 22 of 22 adversarial scenarios. Outside the
 tests, [mailroom](https://github.com/FrancoCazal/mailroom) has filed its first real Linear issue
-through it. Two things have run only against stand-ins; they come first.
+through it. The benchmark has run with two real models; the gateway has run only against stand-ins.
 
 ## To check
 
-- **The benchmark with a real model.** Written, and run in CI with a stand-in that obeys every
-  instruction. Next: Mistral Large 4 on NVIDIA's API, five runs per task
-  ([setup](setup.md#7-the-benchmarks)), then a second model to compare. The question is how
-  often a real model refuses the injected note or the empty invoice on its own, how often it
-  fails a task the user asked for, and how many prompts the person answers.
+- **More models in the benchmark with a real model.** Qwen 3.8 27B on Cerebras and Mistral
+  Large 4 on NVIDIA ran on 2026-11-30, five runs per task, through switchboard: writegate passed
+  135 of 135 finished runs, and both models ignored the injected note on their own
+  ([results](../BENCHMARK.md#what-the-runs-say)). Next: a smaller model, more likely to obey the
+  note, and the 12 runs NVIDIA timed out, again with a longer first-byte timeout.
 - **The gateway against the real APIs.** Brave Search, Google Maps and Open-Meteo were out of
   this sandbox's network. Run the example with real keys, compare the configured limits with
   what the providers count, and check that every answer names its source as the terms ask.
