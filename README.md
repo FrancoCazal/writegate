@@ -581,6 +581,7 @@ as CI does.
 - [Decisions](docs/decisions/README.md): fourteen notes, from why an approval names a proposal
   instead of arguments to the zone a limit counts days in.
 - [Roadmap](docs/roadmap.md) and [the benchmark](BENCHMARK.md).
+- [Releasing](docs/release.md): from a version bump to npm, the malware scan and the tag.
 
 ## License
 
