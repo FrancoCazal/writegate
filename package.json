@@ -1,8 +1,29 @@
 {
   "name": "writegate",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "A safety layer for agent tool calls: validate, ask a human, execute exactly once.",
   "license": "MIT",
+  "author": "Franco Cazal",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FrancoCazal/writegate.git"
+  },
+  "homepage": "https://github.com/FrancoCazal/writegate#readme",
+  "bugs": {
+    "url": "https://github.com/FrancoCazal/writegate/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "llm",
+    "tool-calling",
+    "human-in-the-loop",
+    "approval",
+    "idempotency",
+    "mcp",
+    "model-context-protocol",
+    "vercel-ai-sdk",
+    "gateway"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -61,7 +82,7 @@
     "zod": "^4.6.7"
   },
   "bin": {
-    "writegate-mcp": "./dist/mcp/cli.js"
+    "writegate-mcp": "dist/mcp/cli.js"
   },
   "peerDependenciesMeta": {
     "@modelcontextprotocol/server": {

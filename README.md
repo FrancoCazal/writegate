@@ -10,7 +10,7 @@ TypeScript, Node 22 or later. Zod is the only dependency of the core. The
 [gateway](#mcp-gateway) the MCP TypeScript SDK, and the [Postgres store](#postgres-store) a
 Postgres client.
 
-> **Status: 0.5, not on npm.** The core, an adapter for the Vercel AI SDK, an MCP proxy that
+> **Status: 0.5.1, on npm.** The core, an adapter for the Vercel AI SDK, an MCP proxy that
 > also serves over HTTP as a gateway with keys, limits, a cache, a call log and an approval page
 > for several people, a Postgres store and two benchmarks are here. With real models (Qwen 3.8
 > 27B on Cerebras, Mistral Large 4 on NVIDIA), writegate passed every run that finished, 135 of
@@ -549,15 +549,14 @@ two of them fail.
   does not tell the tool (see [above](#vercel-ai-sdk)), and a failed write is retried with
   `guard.retry`, not through the SDK's flow. The SDK parses the model's input before writegate
   does, so a schema with transforms applies them twice: keep them idempotent.
-- A release on npm.
 
 ## Installing
 
-Not on npm yet. From GitHub, npm builds it on install:
-
 ```bash
-npm install github:FrancoCazal/writegate
+npm install writegate
 ```
+
+Each part needs its own packages: see [Setup](docs/setup.md#1-install).
 
 ## Development
 

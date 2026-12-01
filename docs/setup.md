@@ -5,10 +5,10 @@ and the benchmarks. The [README](../README.md) has every option; this is the ord
 
 ## 1. Install
 
-Node 22 or later. writegate is not on npm yet; npm builds it from GitHub on install:
+Node 22 or later:
 
 ```bash
-npm install github:FrancoCazal/writegate zod
+npm install writegate zod
 ```
 
 Then the packages for the parts you use:

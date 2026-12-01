@@ -29,5 +29,6 @@ using the MCP proxy should not need `ai`. The safety logic should be the same in
 
 ## Consequences
 
-- Not on npm yet: it installs from GitHub, and npm builds it on install.
+- One package to publish. Until 0.5.1 it installed from GitHub, and npm built it on install;
+  since 0.5.1 it is on npm.
 - The benchmarks run on the same guard as the adapters, so they test what apps use.

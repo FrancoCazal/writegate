@@ -19,6 +19,11 @@ gateway has run only against stand-ins.
   ([0014](decisions/0014-a-zone-per-limit-rule.md)). The tests count days and months in Los
   Angeles and Tokyo, across a clock change, and on a day in Asunción that began at 01:00.
 
+## Done in 0.5.1: on npm
+
+- **The package on npm,** after the benchmark with real models of 2026-11-30. The code is
+  0.5.0's; the package names its repository, so the npm page links to it and shows the banner.
+
 ## Waiting on the AI SDK
 
 - **Declines in the AI SDK.** Marking a proposal rejected when the person declines needs the SDK
@@ -55,4 +60,3 @@ gateway has run only against stand-ins.
   already holds the proposals.
 - **OAuth** next to keys, for a team with an identity provider
   ([0009](decisions/0009-keys-as-hashes-and-tools-that-do-not-exist.md)).
-- **A release on npm,** once the real-model results are in.
